@@ -878,17 +878,31 @@ impl HostManager {
                         );
                     }
                 }
-                // Check if saved hook is a UserHook and auto-insert it
+                // Apply per-game Luna settings (or global fallback) and auto-insert a saved UserHook.
                 if let Some(proc_info) = self.attached.read().get(&pid).cloned() {
                     let cfg = self.config.read();
-                    if let Some(saved) =
-                        Self::find_saved_hook_in_map(&cfg.saved_hooks, &proc_info.exe_path)
-                    {
-                        if saved.name.starts_with("UserHook")
-                            || saved.hookcode.starts_with("/H")
-                            || saved.hookcode.starts_with('H')
-                        {
-                            if let Some(lib) = &self.lib {
+                    let saved = Self::find_saved_hook_in_map(&cfg.saved_hooks, &proc_info.exe_path);
+                    let (fd, cp) = if let Some(saved) = saved {
+                        (
+                            saved.custom_flush_delay.unwrap_or(cfg.flush_delay),
+                            saved.custom_codepage.unwrap_or(cfg.default_codepage),
+                        )
+                    } else {
+                        (cfg.flush_delay, cfg.default_codepage)
+                    };
+                    if let Some(lib) = &self.lib {
+                        lib.apply_settings(
+                            fd,
+                            cp,
+                            cfg.max_buffer_size,
+                            cfg.max_history_size,
+                            cfg.enable_pc_hooks,
+                        );
+                        if let Some(saved) = saved {
+                            if saved.name.starts_with("UserHook")
+                                || saved.hookcode.starts_with("/H")
+                                || saved.hookcode.starts_with('H')
+                            {
                                 lib.insert_hook_code(pid, &saved.hookcode);
                             }
                         }
