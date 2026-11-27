@@ -87,8 +87,7 @@ fn insert_hook_code(
     mgr: State<'_, Arc<HostManager>>,
     hookcode: String,
 ) -> Result<DashboardSnapshot, String> {
-    mgr.insert_hook_code(&hookcode)
-        .map_err(|e| e.to_string())?;
+    mgr.insert_hook_code(&hookcode).map_err(|e| e.to_string())?;
     Ok(mgr.snapshot())
 }
 
@@ -201,9 +200,7 @@ fn show_or_recreate_main_window(app: &AppHandle) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
-        return;
-    }
-    if let Some(win_cfg) = app.config().app.windows.first() {
+    } else if let Some(win_cfg) = app.config().app.windows.first() {
         if let Ok(builder) = tauri::WebviewWindowBuilder::from_config(app, win_cfg) {
             if let Ok(w) = builder.build() {
                 let _ = w.show();
@@ -256,6 +253,13 @@ fn setup_tray(app: &AppHandle) -> anyhow::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            // A second launch (e.g. re-clicking the desktop icon while Kiroku
+            // idles in the tray with its webview destroyed) focuses/recreates
+            // the existing window instead of starting a rival instance that
+            // would fight over the fixed WebSocket port and hooking thread.
+            show_or_recreate_main_window(app);
+        }))
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let handle = app.handle().clone();
