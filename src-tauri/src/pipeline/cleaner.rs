@@ -94,7 +94,7 @@ pub fn clean_sentence(raw: &str, process_path: Option<&str>, config: &AppConfig)
         }
     }
 
-    // 5. Apply Regex Filters (matched substrings are removed)
+    // 6. Apply Regex Filters (matched substrings are removed)
     for rule in &config.regex_filters {
         if !rule.enabled || rule.pattern.is_empty() {
             continue;
@@ -107,7 +107,7 @@ pub fn clean_sentence(raw: &str, process_path: Option<&str>, config: &AppConfig)
         }
     }
 
-    // 6. Apply Regex Replacements
+    // 7. Apply Regex Replacements
     for rule in &config.regex_replacements {
         if !rule.enabled || rule.pattern.is_empty() {
             continue;
@@ -127,7 +127,7 @@ pub fn clean_sentence(raw: &str, process_path: Option<&str>, config: &AppConfig)
         }
     }
 
-    // 7. Apply Literal String Replacements
+    // 8. Apply Literal String Replacements
     for rule in &config.string_replacements {
         if !rule.enabled || rule.original.is_empty() {
             continue;
@@ -135,7 +135,7 @@ pub fn clean_sentence(raw: &str, process_path: Option<&str>, config: &AppConfig)
         text = text.replace(&rule.original, &rule.replacement);
     }
 
-    // 8. Normalize whitespace
+    // 9. Normalize whitespace
     if config.normalize_whitespace {
         text = MULTI_SPACE_RE.replace_all(&text, " ").into_owned();
         text = MULTI_NEWLINE_RE.replace_all(&text, "\n").into_owned();
