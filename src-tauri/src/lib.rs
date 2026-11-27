@@ -20,6 +20,7 @@ use tauri::{
 };
 
 static TRAY_READY: AtomicBool = AtomicBool::new(false);
+static IMPORT_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[tauri::command]
 fn get_dashboard_snapshot(mgr: State<'_, Arc<HostManager>>) -> DashboardSnapshot {
@@ -149,26 +150,38 @@ fn import_legacy_config_file(
     path: String,
     content: Option<String>,
 ) -> Result<AppConfig, String> {
-    let p = if let Some(raw_text) = content {
+    let (p, created_tmp) = if let Some(raw_text) = content {
         let ext = if path.to_lowercase().ends_with(".json") {
             "json"
         } else {
             "txt"
         };
-        let tmp = std::env::temp_dir().join(format!("kiroku_import_tmp.{}", ext));
+        let tmp = std::env::temp_dir().join(format!(
+            "kiroku_import_{}_{}.{}",
+            std::process::id(),
+            IMPORT_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ext
+        ));
         std::fs::write(&tmp, raw_text).map_err(|e| e.to_string())?;
-        tmp
+        (tmp, true)
     } else {
-        PathBuf::from(&path)
+        (PathBuf::from(&path), false)
     };
-    let mut cfg = mgr.config.read().clone();
-    if path.to_lowercase().ends_with(".json") {
-        cfg.import_legacy_config64(&p).map_err(|e| e.to_string())?;
-    } else {
-        cfg.import_legacy_regex_filters(&p)
-            .map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        let mut cfg = mgr.config.read().clone();
+        if path.to_lowercase().ends_with(".json") {
+            cfg.import_legacy_config64(&p).map_err(|e| e.to_string())?;
+        } else {
+            cfg.import_legacy_regex_filters(&p)
+                .map_err(|e| e.to_string())?;
+        }
+        mgr.update_config(cfg).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if created_tmp {
+        let _ = std::fs::remove_file(&p);
     }
-    mgr.update_config(cfg).map_err(|e| e.to_string())?;
+    result?;
     Ok(mgr.config.read().clone())
 }
 
