@@ -617,6 +617,9 @@ impl HostManager {
         // Validate key exists if Some
         if let Some(ref k) = key {
             if !threads.contains_key(k) {
+                drop(threads);
+                drop(sel_guard);
+                self.emit_state();
                 return;
             }
         }
