@@ -617,6 +617,9 @@ impl HostManager {
         // Validate key exists if Some
         if let Some(ref k) = key {
             if !threads.contains_key(k) {
+                drop(threads);
+                drop(sel_guard);
+                self.emit_state();
                 return;
             }
         }
@@ -875,17 +878,31 @@ impl HostManager {
                         );
                     }
                 }
-                // Check if saved hook is a UserHook and auto-insert it
+                // Apply per-game Luna settings (or global fallback) and auto-insert a saved UserHook.
                 if let Some(proc_info) = self.attached.read().get(&pid).cloned() {
                     let cfg = self.config.read();
-                    if let Some(saved) =
-                        Self::find_saved_hook_in_map(&cfg.saved_hooks, &proc_info.exe_path)
-                    {
-                        if saved.name.starts_with("UserHook")
-                            || saved.hookcode.starts_with("/H")
-                            || saved.hookcode.starts_with('H')
-                        {
-                            if let Some(lib) = &self.lib {
+                    let saved = Self::find_saved_hook_in_map(&cfg.saved_hooks, &proc_info.exe_path);
+                    let (fd, cp) = if let Some(saved) = saved {
+                        (
+                            saved.custom_flush_delay.unwrap_or(cfg.flush_delay),
+                            saved.custom_codepage.unwrap_or(cfg.default_codepage),
+                        )
+                    } else {
+                        (cfg.flush_delay, cfg.default_codepage)
+                    };
+                    if let Some(lib) = &self.lib {
+                        lib.apply_settings(
+                            fd,
+                            cp,
+                            cfg.max_buffer_size,
+                            cfg.max_history_size,
+                            cfg.enable_pc_hooks,
+                        );
+                        if let Some(saved) = saved {
+                            if saved.name.starts_with("UserHook")
+                                || saved.hookcode.starts_with("/H")
+                                || saved.hookcode.starts_with('H')
+                            {
                                 lib.insert_hook_code(pid, &saved.hookcode);
                             }
                         }
@@ -1057,30 +1074,9 @@ impl HostManager {
                         &cfg,
                     );
                 } else {
-                    let char_len = cleaned.chars().filter(|c| !c.is_whitespace()).count();
                     let mut threads = self.threads.write();
                     if let Some(entry) = threads.get_mut(&key) {
-                        entry.latest_raw = text.clone();
-                        entry.latest_cleaned = cleaned.clone();
-                        entry.total_sentences += 1;
-                        entry.total_chars += char_len as u64;
-                        let id = self
-                            .sentence_counter
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
-                        entry.history.push(SentenceEntry {
-                            id,
-                            timestamp,
-                            raw: text,
-                            cleaned,
-                            char_count: char_len,
-                            is_backlog: false,
-                            is_skip: false,
-                        });
-                        if entry.history.len() > 80 {
-                            let excess = entry.history.len() - 80;
-                            entry.history.drain(0..excess);
-                        }
+                        self.record_sentence(entry, text, cleaned, false, false, true);
                     }
                     drop(threads);
                     self.emit_state();
@@ -1108,36 +1104,53 @@ impl HostManager {
                 if self.selected_thread_key.read().as_ref() == Some(&key) {
                     self.process_selected_sentence(pid, proc_path, &key, raw_text, cleaned, &cfg);
                 } else {
-                    let char_len = cleaned.chars().filter(|c| !c.is_whitespace()).count();
                     let mut threads = self.threads.write();
                     if let Some(entry) = threads.get_mut(&key) {
                         entry.tp.process_id = pid;
-                        entry.latest_raw = raw_text.clone();
-                        entry.latest_cleaned = cleaned.clone();
-                        entry.total_sentences += 1;
-                        entry.total_chars += char_len as u64;
-                        let id = self
-                            .sentence_counter
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
-                        entry.history.push(SentenceEntry {
-                            id,
-                            timestamp,
-                            raw: raw_text,
-                            cleaned,
-                            char_count: char_len,
-                            is_backlog: false,
-                            is_skip: false,
-                        });
-                        if entry.history.len() > 80 {
-                            let excess = entry.history.len() - 80;
-                            entry.history.drain(0..excess);
-                        }
+                        self.record_sentence(entry, raw_text, cleaned, false, false, true);
                     }
                     drop(threads);
                     self.emit_state();
                 }
             }
+        }
+    }
+
+    /// Records a sentence into a thread's rolling history and updates its
+    /// latest/counter fields. `count` controls whether thread totals are
+    /// incremented (suppressed backlog/skip lines are shown but not counted).
+    fn record_sentence(
+        &self,
+        entry: &mut HookThreadView,
+        raw: String,
+        cleaned: String,
+        is_backlog: bool,
+        is_skip: bool,
+        count: bool,
+    ) {
+        let char_len = cleaned.chars().filter(|c| !c.is_whitespace()).count();
+        let id = self
+            .sentence_counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
+        entry.latest_raw = raw.clone();
+        entry.latest_cleaned = cleaned.clone();
+        if count {
+            entry.total_sentences += 1;
+            entry.total_chars += char_len as u64;
+        }
+        entry.history.push(SentenceEntry {
+            id,
+            timestamp,
+            raw,
+            cleaned,
+            char_count: char_len,
+            is_backlog,
+            is_skip,
+        });
+        if entry.history.len() > 80 {
+            let excess = entry.history.len() - 80;
+            entry.history.drain(0..excess);
         }
     }
 
@@ -1227,29 +1240,7 @@ impl HostManager {
                         )
                     }
                 };
-                let char_len = cleaned_em.chars().filter(|c| !c.is_whitespace()).count();
-                let id = self
-                    .sentence_counter
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
-
-                entry.latest_raw = raw.clone();
-                entry.latest_cleaned = cleaned_em.clone();
-                entry.total_sentences += 1;
-                entry.total_chars += char_len as u64;
-                entry.history.push(SentenceEntry {
-                    id,
-                    timestamp,
-                    raw,
-                    cleaned: cleaned_em.clone(),
-                    char_count: char_len,
-                    is_backlog: false,
-                    is_skip: false,
-                });
-                if entry.history.len() > 80 {
-                    let excess = entry.history.len() - 80;
-                    entry.history.drain(0..excess);
-                }
+                self.record_sentence(entry, raw, cleaned_em.clone(), false, false, true);
                 to_dispatch.push((pid, proc_path.clone(), cleaned_em));
                 changed = true;
             }
@@ -1258,32 +1249,16 @@ impl HostManager {
                 let raw = self
                     .take_pending_raw(&suppressed_cand.text)
                     .unwrap_or_else(|| suppressed_cand.text.clone());
-                let char_len = suppressed_cand
-                    .text
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .count();
-                let id = self
-                    .sentence_counter
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
                 let is_skip = reason.is_skip();
 
-                entry.latest_raw = raw.clone();
-                entry.latest_cleaned = suppressed_cand.text.clone();
-                entry.history.push(SentenceEntry {
-                    id,
-                    timestamp,
+                self.record_sentence(
+                    entry,
                     raw,
-                    cleaned: suppressed_cand.text.clone(),
-                    char_count: char_len,
-                    is_backlog: !is_skip,
+                    suppressed_cand.text.clone(),
+                    !is_skip,
                     is_skip,
-                });
-                if entry.history.len() > 80 {
-                    let excess = entry.history.len() - 80;
-                    entry.history.drain(0..excess);
-                }
+                    false,
+                );
                 let _ = self.app_handle.emit(
                     "backlog_suppressed",
                     serde_json::json!({
@@ -1314,31 +1289,10 @@ impl HostManager {
         cfg: &AppConfig,
     ) {
         if !cfg.backlog_filter_enabled && !cfg.skip_filter_enabled {
-            let char_len = cleaned.chars().filter(|c| !c.is_whitespace()).count();
-            let id = self
-                .sentence_counter
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
             {
                 let mut threads = self.threads.write();
                 if let Some(entry) = threads.get_mut(key) {
-                    entry.latest_raw = raw_text.clone();
-                    entry.latest_cleaned = cleaned.clone();
-                    entry.total_sentences += 1;
-                    entry.total_chars += char_len as u64;
-                    entry.history.push(SentenceEntry {
-                        id,
-                        timestamp,
-                        raw: raw_text,
-                        cleaned: cleaned.clone(),
-                        char_count: char_len,
-                        is_backlog: false,
-                        is_skip: false,
-                    });
-                    if entry.history.len() > 80 {
-                        let excess = entry.history.len() - 80;
-                        entry.history.drain(0..excess);
-                    }
+                    self.record_sentence(entry, raw_text, cleaned.clone(), false, false, true);
                 }
             }
             self.dispatch_selected_sentence(pid, proc_path, &cleaned, cfg);
@@ -1372,29 +1326,7 @@ impl HostManager {
                             )
                         }
                     };
-                    let char_len = cleaned_em.chars().filter(|c| !c.is_whitespace()).count();
-                    let id = self
-                        .sentence_counter
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
-
-                    entry.latest_raw = raw.clone();
-                    entry.latest_cleaned = cleaned_em.clone();
-                    entry.total_sentences += 1;
-                    entry.total_chars += char_len as u64;
-                    entry.history.push(SentenceEntry {
-                        id,
-                        timestamp,
-                        raw,
-                        cleaned: cleaned_em.clone(),
-                        char_count: char_len,
-                        is_backlog: false,
-                        is_skip: false,
-                    });
-                    if entry.history.len() > 80 {
-                        let excess = entry.history.len() - 80;
-                        entry.history.drain(0..excess);
-                    }
+                    self.record_sentence(entry, raw, cleaned_em.clone(), false, false, true);
                     to_dispatch.push((pid, proc_path.clone(), cleaned_em));
                     changed = true;
                 }
@@ -1404,32 +1336,16 @@ impl HostManager {
                     let raw = self
                         .take_pending_raw(&suppressed_cand.text)
                         .unwrap_or_else(|| suppressed_cand.text.clone());
-                    let char_len = suppressed_cand
-                        .text
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .count();
-                    let id = self
-                        .sentence_counter
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
                     let is_skip = reason.is_skip();
 
-                    entry.latest_raw = raw.clone();
-                    entry.latest_cleaned = suppressed_cand.text.clone();
-                    entry.history.push(SentenceEntry {
-                        id,
-                        timestamp,
+                    self.record_sentence(
+                        entry,
                         raw,
-                        cleaned: suppressed_cand.text.clone(),
-                        char_count: char_len,
-                        is_backlog: !is_skip,
+                        suppressed_cand.text.clone(),
+                        !is_skip,
                         is_skip,
-                    });
-                    if entry.history.len() > 80 {
-                        let excess = entry.history.len() - 80;
-                        entry.history.drain(0..excess);
-                    }
+                        false,
+                    );
                     let _ = self.app_handle.emit(
                         "backlog_suppressed",
                         serde_json::json!({

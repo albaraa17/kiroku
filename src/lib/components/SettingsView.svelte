@@ -598,6 +598,7 @@
     display: flex;
     flex-direction: column;
     height: 100%;
+    min-height: 0;
     padding: 1.25rem 1.5rem;
     gap: 1rem;
     overflow: hidden;
@@ -645,6 +646,7 @@
 
   .settings-scroll {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -674,7 +676,7 @@
 
   .form-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
     gap: 1rem;
   }
 
@@ -704,7 +706,7 @@
     & input[type='number'],
     & input[type='text'],
     & select {
-      background: var(--accent);
+      background-color: var(--accent);
       color: var(--main-text);
       border: 1px solid rgba(255, 255, 255, 0.12);
       border-radius: 6px;
@@ -729,7 +731,7 @@
 
   .switches-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
     gap: 0.75rem;
   }
 

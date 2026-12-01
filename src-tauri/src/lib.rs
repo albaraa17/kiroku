@@ -20,6 +20,7 @@ use tauri::{
 };
 
 static TRAY_READY: AtomicBool = AtomicBool::new(false);
+static IMPORT_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[tauri::command]
 fn get_dashboard_snapshot(mgr: State<'_, Arc<HostManager>>) -> DashboardSnapshot {
@@ -86,8 +87,7 @@ fn insert_hook_code(
     mgr: State<'_, Arc<HostManager>>,
     hookcode: String,
 ) -> Result<DashboardSnapshot, String> {
-    mgr.insert_hook_code(&hookcode)
-        .map_err(|e| e.to_string())?;
+    mgr.insert_hook_code(&hookcode).map_err(|e| e.to_string())?;
     Ok(mgr.snapshot())
 }
 
@@ -149,26 +149,38 @@ fn import_legacy_config_file(
     path: String,
     content: Option<String>,
 ) -> Result<AppConfig, String> {
-    let p = if let Some(raw_text) = content {
+    let (p, created_tmp) = if let Some(raw_text) = content {
         let ext = if path.to_lowercase().ends_with(".json") {
             "json"
         } else {
             "txt"
         };
-        let tmp = std::env::temp_dir().join(format!("kiroku_import_tmp.{}", ext));
+        let tmp = std::env::temp_dir().join(format!(
+            "kiroku_import_{}_{}.{}",
+            std::process::id(),
+            IMPORT_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ext
+        ));
         std::fs::write(&tmp, raw_text).map_err(|e| e.to_string())?;
-        tmp
+        (tmp, true)
     } else {
-        PathBuf::from(&path)
+        (PathBuf::from(&path), false)
     };
-    let mut cfg = mgr.config.read().clone();
-    if path.to_lowercase().ends_with(".json") {
-        cfg.import_legacy_config64(&p).map_err(|e| e.to_string())?;
-    } else {
-        cfg.import_legacy_regex_filters(&p)
-            .map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        let mut cfg = mgr.config.read().clone();
+        if path.to_lowercase().ends_with(".json") {
+            cfg.import_legacy_config64(&p).map_err(|e| e.to_string())?;
+        } else {
+            cfg.import_legacy_regex_filters(&p)
+                .map_err(|e| e.to_string())?;
+        }
+        mgr.update_config(cfg).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if created_tmp {
+        let _ = std::fs::remove_file(&p);
     }
-    mgr.update_config(cfg).map_err(|e| e.to_string())?;
+    result?;
     Ok(mgr.config.read().clone())
 }
 
@@ -188,9 +200,7 @@ fn show_or_recreate_main_window(app: &AppHandle) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
-        return;
-    }
-    if let Some(win_cfg) = app.config().app.windows.first() {
+    } else if let Some(win_cfg) = app.config().app.windows.first() {
         if let Ok(builder) = tauri::WebviewWindowBuilder::from_config(app, win_cfg) {
             if let Ok(w) = builder.build() {
                 let _ = w.show();
@@ -201,8 +211,8 @@ fn show_or_recreate_main_window(app: &AppHandle) {
 }
 
 fn setup_tray(app: &AppHandle) -> anyhow::Result<()> {
-    let show_i = MenuItem::with_id(app, "show", "Open Kiroku", true, None::<&str>)?;
-    let quit_i = MenuItem::with_id(app, "quit", "Quit Kiroku", true, None::<&str>)?;
+    let show_i = MenuItem::with_id(app, "show", "Show Window", true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
 
     let mut builder = TrayIconBuilder::new()
@@ -243,6 +253,13 @@ fn setup_tray(app: &AppHandle) -> anyhow::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            // A second launch (e.g. re-clicking the desktop icon while Kiroku
+            // idles in the tray with its webview destroyed) focuses/recreates
+            // the existing window instead of starting a rival instance that
+            // would fight over the fixed WebSocket port and hooking thread.
+            show_or_recreate_main_window(app);
+        }))
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let handle = app.handle().clone();

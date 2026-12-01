@@ -337,6 +337,7 @@
     display: flex;
     flex-direction: column;
     height: 100%;
+    min-height: 0;
     padding: 1.25rem 1.5rem;
     gap: 1rem;
     overflow: hidden;
@@ -364,7 +365,7 @@
     border-radius: var(--big-radius);
     padding: 0.85rem 1.1rem;
     display: grid;
-    grid-template-columns: 1fr auto 1fr;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: center;
     gap: 1rem;
   }
@@ -412,8 +413,9 @@
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(440px, 1fr));
     gap: 1rem;
+    overflow-y: auto;
   }
 
   .panel-card {
@@ -424,7 +426,8 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
-    overflow: hidden;
+    min-width: 0;
+    overflow-y: auto;
 
     & h3 {
       font-size: 15px;
@@ -497,6 +500,7 @@
 
   .rules-scroll {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     display: flex;
     flex-direction: column;

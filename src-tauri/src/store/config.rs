@@ -97,26 +97,20 @@ pub fn same_game_path(path_a: &str, path_b: &str) -> bool {
         return true;
     }
 
-    let pa = Path::new(&norm_a);
-    let pb = Path::new(&norm_b);
-    let Some(exe_a) = pa.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    let Some(exe_b) = pb.file_name().and_then(|s| s.to_str()) else {
+    // Split on '\\' explicitly (after normalising '/') so the comparison is
+    // identical on Windows and Unix, where `std::path` would treat '\\'
+    // differently.
+    let parts_a: Vec<&str> = norm_a.split('\\').filter(|s| !s.is_empty()).collect();
+    let parts_b: Vec<&str> = norm_b.split('\\').filter(|s| !s.is_empty()).collect();
+    let (Some(&exe_a), Some(&exe_b)) = (parts_a.last(), parts_b.last()) else {
         return false;
     };
     if !exe_a.eq_ignore_ascii_case(exe_b) {
         return false;
     }
 
-    let parent_a = pa
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str());
-    let parent_b = pb
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str());
+    let parent_a = parts_a.get(parts_a.len().wrapping_sub(2)).copied();
+    let parent_b = parts_b.get(parts_b.len().wrapping_sub(2)).copied();
 
     match (parent_a, parent_b) {
         (Some(fa), Some(fb)) if !fa.is_empty() && !fb.is_empty() => fa.eq_ignore_ascii_case(fb),
@@ -607,6 +601,7 @@ mod tests {
         assert!(same_game_path(sp, sp_moved), "Same game folder on a different drive should match");
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_defaults_import_and_lunahost_dll_load() {
         let res_dir = AppConfig::resolve_resources_dir();

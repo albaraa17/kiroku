@@ -22,28 +22,6 @@ impl ThreadParam {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SearchParam {
-    pub pattern: [u8; 30],
-    pub address_method: i32,
-    pub search_method: i32,
-    pub length: i32,
-    pub offset: i32,
-    pub search_time: i32,
-    pub max_records: i32,
-    pub codepage: i32,
-    pub padding: i64,
-    pub min_address: u64,
-    pub max_address: u64,
-    pub boundary_module: [u16; 120],
-    pub export_module: [u16; 120],
-    pub text: [u16; 30],
-    pub isjithook: bool,
-    pub sharememname: [u16; 64],
-    pub sharememsize: u64,
-}
-
 pub type ProcessEvent = unsafe extern "C" fn(pid: u32);
 pub type ThreadEventMaybeEmbed = unsafe extern "C" fn(
     hookcode: *const u16,
@@ -256,7 +234,5 @@ mod tests {
     fn test_ffi_struct_layouts() {
         assert_eq!(std::mem::size_of::<ThreadParam>(), 32);
         assert_eq!(std::mem::align_of::<ThreadParam>(), 8);
-        assert_eq!(std::mem::size_of::<SearchParam>(), 768);
-        assert_eq!(std::mem::align_of::<SearchParam>(), 8);
     }
 }
