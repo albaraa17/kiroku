@@ -633,7 +633,7 @@
   }
 
   .mini-select {
-    background: var(--accent);
+    background-color: var(--accent);
     color: var(--main-text);
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 4px;
@@ -722,12 +722,14 @@
   }
 
   .workspace-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 430px) minmax(0, 1fr);
+    display: flex;
+    flex-wrap: wrap;
+    align-content: flex-start;
     gap: 1rem;
     flex: 1;
     min-height: 0;
     min-width: 0;
+    overflow-y: auto;
   }
 
   .threads-pane,
@@ -737,6 +739,7 @@
     border: 1px solid rgba(255, 255, 255, 0.06);
     display: flex;
     flex-direction: column;
+    flex: 1 1 430px;
     min-height: 0;
     min-width: 0;
     overflow: hidden;
@@ -795,7 +798,8 @@
   }
 
   .search-box {
-    flex: 1;
+    flex: 1 1 0;
+    min-width: 0;
     position: relative;
     display: flex;
     align-items: center;
@@ -822,7 +826,8 @@
   .hookcode-form {
     display: flex;
     gap: 0.25rem;
-    width: 155px;
+    flex: 0 0 auto;
+    width: 200px;
     & input {
       width: 100%;
       background: var(--main-background);

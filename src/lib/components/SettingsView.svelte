@@ -706,7 +706,7 @@
     & input[type='number'],
     & input[type='text'],
     & select {
-      background: var(--accent);
+      background-color: var(--accent);
       color: var(--main-text);
       border: 1px solid rgba(255, 255, 255, 0.12);
       border-radius: 6px;

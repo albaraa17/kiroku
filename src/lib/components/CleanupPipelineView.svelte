@@ -413,8 +413,9 @@
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: repeat(auto-fit, minmax(440px, 1fr));
     gap: 1rem;
+    overflow-y: auto;
   }
 
   .panel-card {
@@ -425,7 +426,8 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
-    overflow: hidden;
+    min-width: 0;
+    overflow-y: auto;
 
     & h3 {
       font-size: 15px;
