@@ -486,6 +486,7 @@
     flex-direction: column;
     height: 100%;
     width: 100%;
+    min-height: 0;
     padding: 1rem 1.25rem;
     gap: 1rem;
     overflow: hidden;
@@ -722,10 +723,11 @@
 
   .workspace-grid {
     display: grid;
-    grid-template-columns: 430px 1fr;
+    grid-template-columns: minmax(0, 430px) minmax(0, 1fr);
     gap: 1rem;
     flex: 1;
     min-height: 0;
+    min-width: 0;
   }
 
   .threads-pane,
@@ -736,6 +738,7 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
+    min-width: 0;
     overflow: hidden;
   }
 
@@ -847,6 +850,7 @@
   .thread-list,
   .sentence-feed {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     padding: 0.75rem;
     display: flex;

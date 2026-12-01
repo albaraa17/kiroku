@@ -175,6 +175,7 @@
     display: flex;
     flex-direction: column;
     height: 100%;
+    min-height: 0;
     padding: 1.25rem 1.5rem;
     gap: 1rem;
     overflow: hidden;
@@ -275,9 +276,10 @@
 
   .process-grid {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
     gap: 0.75rem;
     align-content: start;
     padding-right: 4px;
@@ -413,6 +415,7 @@
 
   .saved-list {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
