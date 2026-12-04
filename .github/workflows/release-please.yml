@@ -1,0 +1,26 @@
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  pull-requests: write
+
+name: release-please
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: googleapis/release-please-action@v4
+        with:
+          manifest-config: .release-please-manifest.json
+          config-file: release-please-config.json
+          # Use a PAT so that the tag push triggers the release.yml workflow.
+          # GITHUB_TOKEN does not trigger downstream workflows by design.
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+          draft: true
+    permissions:
+      pull-requests: write
+      contents: write

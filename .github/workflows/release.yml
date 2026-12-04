@@ -1,47 +1,60 @@
-name: Release Build
+name: 'Publish Release'
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
 
 jobs:
-  build-tauri:
+  publish-tauri:
     permissions:
       contents: write
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: 'windows-latest'
-            args: ''
+        platform: [windows-latest]
 
     runs-on: ${{ matrix.platform }}
+
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Setup Rust stable
+      - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install dependencies
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
         run: bun install
 
-      - name: Build frontend
-        run: bun run build
+      - name: Typecheck frontend code
+        run: bun run check
 
-      - name: Build Tauri app
-        uses: tauri-apps/tauri-action@v0
+      - name: Get Release Notes
+        id: get_notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${{ github.ref_name }}" --json body -q .body > release_notes.md 2>/dev/null; then
+            echo "notes<<EOF" >> $GITHUB_OUTPUT
+            cat release_notes.md >> $GITHUB_OUTPUT
+            echo "EOF" >> $GITHUB_OUTPUT
+          else
+            echo "notes=Automated release build for Kiroku." >> $GITHUB_OUTPUT
+          fi
+
+      - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'Kiroku ${{ github.ref_name }}'
-          releaseBody: 'Automated release build for Kiroku.'
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }}
+          releaseBody: ${{ steps.get_notes.outputs.notes }}
