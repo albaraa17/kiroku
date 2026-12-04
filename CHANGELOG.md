@@ -1,0 +1,11 @@
+# Changelog
+
+## 1.2.0 (2026-12-04)
+
+## What's Changed
+* fix: various UI and logic fixes; code refactors by @kofta999 in https://github.com/albaraa17/kiroku/pull/1
+
+## New Contributors
+* @kofta999 made their first contribution in https://github.com/albaraa17/kiroku/pull/1
+
+**Full Changelog**: https://github.com/albaraa17/kiroku/compare/v1.1.0...v1.2.0
