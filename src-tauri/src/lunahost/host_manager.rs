@@ -1215,15 +1215,41 @@ impl HostManager {
         let sel_key = self.selected_thread_key.read().clone()?;
         let cfg = self.config.read().clone();
         let (pid, proc_path) = {
-            let threads = self.threads.read();
-            let entry = threads.get(&sel_key)?;
+            let mut threads = self.threads.write();
+            let entry = threads.get_mut(&sel_key)?;
+            let is_knife = entry.is_knife;
             let pid = entry.tp.process_id;
+
+            // Clear the suppressed badge on the matching history entry (or record it if evicted)
+            if let Some(hist) = entry
+                .history
+                .iter_mut()
+                .rev()
+                .find(|h| (h.is_backlog || h.is_skip) && h.cleaned == cand.text)
+            {
+                hist.is_backlog = false;
+                hist.is_skip = false;
+                entry.total_sentences += 1;
+                entry.total_chars += hist.char_count as u64;
+            } else {
+                let raw = self
+                    .take_pending_raw(&cand.text)
+                    .unwrap_or_else(|| cand.text.clone());
+                self.record_sentence(entry, raw, cand.text.clone(), false, false, true);
+            }
+
             let proc_path = self
                 .attached
                 .read()
                 .get(&pid)
                 .map(|p| p.exe_path.clone())
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    if is_knife {
+                        "knife.exe".to_string()
+                    } else {
+                        String::new()
+                    }
+                });
             (pid, proc_path)
         };
         self.dispatch_selected_sentence(pid, proc_path, &cand.text, &cfg);
