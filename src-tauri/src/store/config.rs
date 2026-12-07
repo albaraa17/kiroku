@@ -214,6 +214,8 @@ pub struct AppConfig {
     pub normalize_whitespace: bool,
     pub hide_garbage_threads: bool,
     #[serde(default = "default_true")]
+    pub flood_guard_enabled: bool,
+    #[serde(default = "default_true")]
     pub backlog_filter_enabled: bool,
     #[serde(default = "default_true")]
     pub skip_filter_enabled: bool,
@@ -266,6 +268,7 @@ impl Default for AppConfig {
             filter_chinese_segments: true,
             normalize_whitespace: true,
             hide_garbage_threads: false,
+            flood_guard_enabled: true,
             backlog_filter_enabled: true,
             skip_filter_enabled: true,
             skip_settle_ms: 120,
@@ -341,6 +344,8 @@ impl AppConfig {
             self.default_codepage = 932;
         }
         self.skip_settle_ms = self.skip_settle_ms.clamp(30, 2000);
+        self.backlog_filter_enabled = self.flood_guard_enabled;
+        self.skip_filter_enabled = self.flood_guard_enabled;
     }
 
     pub fn load_or_init(config_file: &Path, defaults_dir: Option<&Path>) -> Self {
@@ -348,6 +353,13 @@ impl AppConfig {
             if let Ok(content) = fs::read_to_string(config_file) {
                 match serde_json::from_str::<AppConfig>(&content) {
                     Ok(mut cfg) => {
+                        // Migrate legacy configs that only had separate backlog/skip toggles
+                        if !content.contains("\"flood_guard_enabled\"") {
+                            cfg.flood_guard_enabled =
+                                cfg.backlog_filter_enabled || cfg.skip_filter_enabled;
+                        }
+                        cfg.backlog_filter_enabled = cfg.flood_guard_enabled;
+                        cfg.skip_filter_enabled = cfg.flood_guard_enabled;
                         cfg.sanitize();
                         return cfg;
                     }
@@ -582,6 +594,91 @@ impl AppConfig {
                     .creation_flags(CREATE_NO_WINDOW)
                     .status();
             }
+        }
+    }
+}
+
+/// Lightweight per-game persisted history ring (stored in `flood_history.json` alongside
+/// `kiroku_config.json`) so backlog protection works immediately after save loads or restarts.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FloodHistoryEntry {
+    pub exe_path: String,
+    pub updated_at_ms: u64,
+    pub keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FloodHistoryStore {
+    #[serde(default)]
+    pub games: Vec<FloodHistoryEntry>,
+}
+
+impl FloodHistoryStore {
+    pub const MAX_GAMES: usize = 30;
+    pub const MAX_KEYS_PER_GAME: usize = 100;
+
+    pub fn load(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string(self)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn get_keys(&self, exe_path: &str) -> Vec<String> {
+        if exe_path.trim().is_empty() {
+            return Vec::new();
+        }
+        self.games
+            .iter()
+            .find(|g| same_game_path(&g.exe_path, exe_path))
+            .map(|g| g.keys.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn upsert_keys(&mut self, exe_path: &str, keys: Vec<String>) {
+        let trimmed = exe_path.trim();
+        if trimmed.is_empty() || keys.is_empty() {
+            return;
+        }
+        let keep_from = keys.len().saturating_sub(Self::MAX_KEYS_PER_GAME);
+        let bounded: Vec<String> = keys[keep_from..].to_vec();
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        if let Some(existing) = self
+            .games
+            .iter_mut()
+            .find(|g| same_game_path(&g.exe_path, trimmed))
+        {
+            existing.exe_path = trimmed.to_string();
+            existing.updated_at_ms = now_ms;
+            existing.keys = bounded;
+        } else {
+            self.games.push(FloodHistoryEntry {
+                exe_path: trimmed.to_string(),
+                updated_at_ms: now_ms,
+                keys: bounded,
+            });
+        }
+
+        // Keep most recently updated games up to MAX_GAMES
+        if self.games.len() > Self::MAX_GAMES {
+            self.games
+                .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+            self.games.truncate(Self::MAX_GAMES);
         }
     }
 }

@@ -8,9 +8,10 @@ use windows_sys::Win32::Foundation::{BOOL, CloseHandle, FALSE, HWND, LPARAM, MAX
 use windows_sys::Win32::System::Threading::{
     IsWow64Process, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    GWL_EXSTYLE, IsWindowVisible, WS_EX_TOOLWINDOW,
+    EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, GWL_EXSTYLE, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 
 static ICON_CACHE: Lazy<Mutex<HashMap<String, Option<String>>>> =
@@ -242,5 +243,37 @@ pub fn write_luna_game_bridge_json(pid: u32, exe: &str, title: &str) {
         } else {
             let _ = std::fs::write(&bridge_path, &json_str);
         }
+    }
+}
+
+/// Passive check (no global hook): returns `true` when physical `Ctrl` is currently held
+/// AND the foreground window belongs to `target_pid` (or `Magpie.exe` upscaling the game).
+pub fn is_skip_key_held_for_pid(target_pid: u32) -> bool {
+    if target_pid == 0 {
+        return false;
+    }
+    unsafe {
+        if (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) == 0 {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut fg_pid: u32 = 0;
+        GetWindowThreadProcessId(fg, &mut fg_pid);
+        if fg_pid == target_pid {
+            return true;
+        }
+        if fg_pid != 0 {
+            if let Some((fg_path, _)) = query_process_info(fg_pid) {
+                if let Some(fname) = Path::new(&fg_path).file_name().and_then(|s| s.to_str()) {
+                    if fname.eq_ignore_ascii_case("magpie.exe") {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 }

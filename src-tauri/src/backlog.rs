@@ -1,28 +1,33 @@
-//! Backlog-flood detector.
+//! Unified Flood Protection (`FloodGuard` / `BacklogDetector`).
 //!
-//! Suppresses backlog redraws (multi-line dumps, line-by-line scroll replays,
-//! focus redraws) while guaranteeing that **novel text is always emitted**.
+//! Single state machine (`Live` / `Pending` / `SkipWave` / `BacklogSession`) that
+//! suppresses backlog floods (multi-line dumps, scroll replays, focus redraws) AND
+//! fast-skip floods (rapid skip waves, Ctrl-skip, concatenated multi-turn dumps),
+//! while guaranteeing live single-turn reading stays at 0ms and never drops real dialogue.
 //!
 //! Pipeline per candidate line:
-//! 1. Normalise (fullwidth ASCII, ruby, control codes, `」「` hard boundary,
-//!    `【name】` speaker tags) into a whitespace/bracket-free matching key with
-//!    hard-segment offsets.
-//! 2. Gate 0 – redraw of the last emitted / currently held line -> drop.
-//! 3. Analyse against the rolling history: overlapping substring hits,
-//!    nested-hit removal, union coverage, longest index-contiguous chain,
-//!    per-segment residual with speaker-label exclusion in dump context.
-//! 4. Gate 1 – novelty veto: residual >= `novel_min_weight` (or a trailing
-//!    novel run after a quote) -> always emit. Nothing can override this.
-//! 5. Gate 2 – learned secondary backlog thread (never the primary thread).
-//! 6. Repeat scoring + state machine (`Live` / `Pending` / `Backlog`).
-//!    Repeats that are not suppressed are held for `hold_window` and then
-//!    emitted in original order (flush-on-next-event or on `on_tick`).
-//!
-//! The module is synchronous and clock-free: every event carries its own
-//! `Instant`, and the caller must drive [`BacklogDetector::on_tick`]
-//! (e.g. every 50 ms) so held lines are released.
+//! 0. Normalise (fullwidth ASCII, ruby, control codes, speaker prefixes up to 12 chars
+//!    regardless of kanji weight) into a whitespace/bracket-free matching key with
+//!    segment offsets and meaningful character count.
+//! 1. Stage 1 – Redraw of last emitted or currently held line -> suppress (`Redraw`).
+//! 2. Stage 2 – Order-independent multi-line backlog dump (`M >= 2 && R >= 0.65`, or
+//!    `M >= 3 && (R >= 0.35 || long_matches >= 3)`), with NVL cumulative tail-append
+//!    safeguard so NVL page appends emit only the new trailing sentence.
+//! 3. Stage 3 – Tiered single-line history replay:
+//!    - Immediate suppress for `>= 14` meaningful chars, recent 1..=4 lines (`>= 6` chars),
+//!      active `BacklogSession`, `SkipWave`, or 2nd repeat during `Pending`.
+//!    - Brief `150ms` `Pending` hold for older `6..=13` char repeats in `Live` mode
+//!      (so common slice-of-life phrases like `「おはようございます」` emit cleanly unless
+//!      corroborated by a backlog scroll burst).
+//!    - `<= 5` meaningful chars are immune in `Live` mode.
+//! 4. Stage 4 – Structural multi-turn skip dump splitter (operates on pre-speaker-strip
+//!    raw text; guards inline quotes like `「赤」「青」「黄」の三色`; narration/2-turn
+//!    splitting gated strictly on `ctrl_held || in_skip_wave`).
+//! 5. Stage 5 – Adaptive `SkipWave` with `flush_delay`-aware burst entry, wave
+//!    continuation hysteresis, passive `Ctrl`-held support with quiet ceiling, and
+//!    clean-history invariant (only actually emitted lines enter `history`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -34,15 +39,37 @@ pub struct ThreadKey(pub u64);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Candidate {
+    /// Cleaned text ready for display / broadcast.
     pub text: String,
+    /// Pre-speaker-strip raw text used for structural multi-turn detection.
+    pub raw: String,
     pub thread: ThreadKey,
-    /// Capture time – ideally taken on the hook side, not after pipe batching.
     pub at: Instant,
 }
 
 impl Candidate {
     pub fn new(text: impl Into<String>, thread: ThreadKey, at: Instant) -> Self {
-        Self { text: text.into(), thread, at }
+        let s = text.into();
+        Self {
+            raw: s.clone(),
+            text: s,
+            thread,
+            at,
+        }
+    }
+
+    pub fn with_raw(
+        raw: impl Into<String>,
+        text: impl Into<String>,
+        thread: ThreadKey,
+        at: Instant,
+    ) -> Self {
+        Self {
+            raw: raw.into(),
+            text: text.into(),
+            thread,
+            at,
+        }
     }
 }
 
@@ -52,15 +79,13 @@ pub enum Reason {
     Empty,
     /// Same as the last emitted / held line (focus, menu-close, backlog-close redraw).
     Redraw,
-    /// Emitted by a learned secondary backlog thread.
-    BacklogThread,
-    /// Several contiguous history lines joined by hard boundaries.
+    /// Several historical lines joined inside a single backlog render.
     BacklogDump,
-    /// Line-by-line backlog scrolling (reverse steps / inside a backlog session).
+    /// Single-line backlog scroll replay.
     BacklogScroll,
-    /// Forward contiguous replay of recent history (load + skip re-read).
+    /// Already-read line encountered during a fast-skip wave.
     BacklogRun,
-    /// Intermediate line suppressed during a rapid-fire skip wave (3+ fast lines).
+    /// Intermediate line suppressed during a rapid-fire skip wave.
     SkipBurst,
     /// Earlier turns suppressed from a single-event concatenated multi-turn skip dump.
     SkipDump,
@@ -70,13 +95,6 @@ impl Reason {
     pub fn is_skip(self) -> bool {
         matches!(self, Reason::SkipBurst | Reason::SkipDump)
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThreadRole {
-    Unknown,
-    Primary,
-    Backlog,
 }
 
 /// Result of feeding one event. `emit` is in display order.
@@ -90,82 +108,63 @@ pub struct Outcome {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Master Flood Protection toggle (covers both backlog and fast-skip).
+    pub enabled: bool,
+    /// Landing-line settle delay configured via Settings slider (default 120ms).
+    pub settle_window: Duration,
+    /// Active game's LunaHost `flush_delay`, used to make skip-wave hysteresis jitter-proof.
+    pub flush_delay: Duration,
     pub history_cap: usize,
-    /// History lines at or above this weight are matched as substrings;
-    /// lighter lines only match whole hard segments.
-    pub pattern_min_weight: f32,
-    /// Gate 1: residual weight that always counts as new story text.
-    pub novel_min_weight: f32,
-    /// Gate 1b: novel run trailing a matched quote in the same segment.
-    pub suffix_novel_min_weight: f32,
-    /// Max weight of an unmatched speaker label inside a dump.
-    pub label_max_weight: f32,
-    /// Min weight of a candidate for reverse containment (C ⊂ H).
-    pub contained_min_weight: f32,
-    /// covered / (covered + residual) needed to call a line a repeat.
-    pub repeat_cover_ratio: f32,
     pub redraw_window: Duration,
-    pub burst_window: Duration,
-    pub hold_window: Duration,
-    pub isolation_gap: Duration,
-    pub input_window: Duration,
-    pub continuity_window: Duration,
     pub backlog_timeout: Duration,
-    pub page_jump: u64,
-    pub recent_lines: u64,
-    pub suppress_score: i32,
-    pub thread_window: usize,
-    pub thread_min_events: usize,
-    pub thread_match_ratio: f32,
-    /// Policy: suppress forward replays of recent history (load save + skip).
-    pub suppress_rereads: bool,
+    /// Hold window for older 6..=13 char exact repeats in Live mode (catches scroll bursts
+    /// without blocking legit repeated phrases like 「おはようございます」).
+    pub pending_hold_window: Duration,
+    pub dump_min_matches: usize,
+    pub dump_min_coverage: f32,
+    pub dump_high_matches: usize,
+    pub dump_high_min_coverage: f32,
+    pub replay_immediate_min_chars: usize,
+    pub replay_recent_lines: u64,
+    pub replay_recent_min_chars: usize,
     pub suppressed_ring_cap: usize,
-    /// Policy: suppress backlog dumps, scroll replays, and redraws.
-    pub backlog_filter_enabled: bool,
-    /// Policy: suppress rapid-fire skip waves and multi-turn skip dumps, emitting only the landing line.
-    pub skip_filter_enabled: bool,
-    /// Settle / burst window for skip waves (default 120ms, configurable via Settings slider).
-    pub skip_settle_window: Duration,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
+            enabled: true,
+            settle_window: Duration::from_millis(120),
+            flush_delay: Duration::from_millis(50),
             history_cap: 128,
-            pattern_min_weight: 8.0,
-            novel_min_weight: 8.0,
-            suffix_novel_min_weight: 4.0,
-            label_max_weight: 6.0,
-            contained_min_weight: 12.0,
-            repeat_cover_ratio: 0.6,
             redraw_window: Duration::from_secs(3),
-            burst_window: Duration::from_millis(150),
-            hold_window: Duration::from_millis(150),
-            isolation_gap: Duration::from_secs(1),
-            input_window: Duration::from_secs(1),
-            continuity_window: Duration::from_secs(3),
             backlog_timeout: Duration::from_secs(2),
-            page_jump: 8,
-            recent_lines: 10,
-            suppress_score: 4,
-            thread_window: 20,
-            thread_min_events: 10,
-            thread_match_ratio: 0.9,
-            suppress_rereads: true,
+            pending_hold_window: Duration::from_millis(150),
+            dump_min_matches: 2,
+            dump_min_coverage: 0.65,
+            dump_high_matches: 3,
+            dump_high_min_coverage: 0.35,
+            replay_immediate_min_chars: 14,
+            replay_recent_lines: 4,
+            replay_recent_min_chars: 6,
             suppressed_ring_cap: 32,
-            backlog_filter_enabled: true,
-            skip_filter_enabled: false,
-            skip_settle_window: Duration::from_millis(120),
         }
     }
 }
 
+/// Type alias emphasizing the unified role of the detector.
+pub type FloodGuard = BacklogDetector;
+
 // ───────────────────────────── normalisation ─────────────────────────────
 
-/// Information weight: kanji 2, kana 1, other alphanumerics 0.25, rest 0.
+/// Information weight: kanji 2, kana 1, other alphanumerics 0.25, punctuation/symbols 0.
 fn char_weight(c: char) -> f32 {
     match c {
-        '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}' | '々' | '〆' => 2.0,
+        '\u{4E00}'..='\u{9FFF}'
+        | '\u{3400}'..='\u{4DBF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '々'
+        | '〆' => 2.0,
         '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}' | 'ー' | '\u{FF66}'..='\u{FF9D}' => 1.0,
         c if c.is_alphanumeric() => 0.25,
         _ => 0.0,
@@ -174,6 +173,10 @@ fn char_weight(c: char) -> f32 {
 
 fn weight_of(s: &str) -> f32 {
     s.chars().map(char_weight).sum()
+}
+
+fn meaningful_len(s: &str) -> usize {
+    s.chars().filter(|&c| char_weight(c) > 0.0).count()
 }
 
 fn map_char(c: char) -> Option<char> {
@@ -188,14 +191,45 @@ fn map_char(c: char) -> Option<char> {
     }
 }
 
+/// Japanese particles / continuation punctuation that follow an inline quoted word
+/// (e.g. `「赤」「青」「黄」の三色があった。`) rather than starting a new dialogue turn.
+fn is_inline_quote_follower(c: char) -> bool {
+    matches!(
+        c,
+        'の' | 'と'
+            | 'が'
+            | 'を'
+            | 'は'
+            | 'に'
+            | 'で'
+            | 'や'
+            | 'も'
+            | 'へ'
+            | 'か'
+            | '、'
+            | '。'
+            | '！'
+            | '？'
+            | '）'
+            | ')'
+            | '」'
+            | '』'
+    )
+}
+
 #[derive(Debug)]
 struct Normalized {
-    /// Matching key: no whitespace, no 「」『』, no speaker tags.
+    /// Matching key: no whitespace, no 「」『』, no speaker prefixes.
     key: String,
-    /// Byte offset in `key` where each (non-empty) hard segment starts.
+    /// Byte offset in `key` where each non-empty segment starts.
     seg_starts: Vec<usize>,
+    /// Whether each segment contained dialogue quotes `「` / `『`.
     seg_quoted: Vec<bool>,
+    /// Original pre-stripped text of each segment (used for lossless NVL tail extraction).
+    seg_orig: Vec<String>,
+    /// Speaker names explicitly extracted from `【Name】` or `Name「`.
     names: Vec<String>,
+    meaningful: usize,
     weight: f32,
 }
 
@@ -207,19 +241,23 @@ impl Normalized {
         let end = self.seg_starts.get(i + 1).copied().unwrap_or(self.key.len());
         self.seg_starts[i]..end
     }
-    fn seg_of(&self, byte: usize) -> usize {
-        self.seg_starts.partition_point(|&s| s <= byte).saturating_sub(1)
-    }
 }
 
 fn normalize(raw: &str) -> Normalized {
     let has_ruby = raw.contains('《');
     let mut buf = String::with_capacity(raw.len());
+    let mut orig_buf = String::with_capacity(raw.len());
     let mut in_ruby = false;
     let mut last_sig: Option<char> = None;
     let mut prev_is_close_quote = false;
-    for ch in raw.chars() {
-        let Some(ch) = map_char(ch) else { continue };
+
+    for raw_ch in raw.chars() {
+        let Some(ch) = map_char(raw_ch) else { continue };
+        let orig_ch = if matches!(raw_ch, '\r' | '\u{2028}' | '\u{2029}') {
+            '\n'
+        } else {
+            raw_ch
+        };
         if has_ruby {
             if ch == '《' {
                 in_ruby = true;
@@ -235,31 +273,51 @@ fn normalize(raw: &str) -> Normalized {
                 continue;
             }
         }
-        // Segment break after closing quote when followed by next non-whitespace character,
-        // or between adjacent quotes 「a」「b」 -> two hard segments.
+
+        // Segment break after closing quote when followed by next non-whitespace non-particle char,
+        // or between adjacent quotes 「a」「b」 -> two segments.
         if prev_is_close_quote && !ch.is_whitespace() && ch != '\n' {
-            buf.push('\n');
+            if !is_inline_quote_follower(ch) {
+                buf.push('\n');
+                orig_buf.push('\n');
+            }
             prev_is_close_quote = false;
         } else if matches!(ch, '「' | '『') && matches!(last_sig, Some('」' | '』')) {
             buf.push('\n');
+            orig_buf.push('\n');
         } else if matches!(ch, '「' | '『') {
             // Segment break between narration and dialogue:
-            // e.g. "分からなかった。絵理子" -> split after "。" so "絵理子「..." starts as a new segment.
+            // e.g. "分からなかった。絵理子「..." -> split after "。" so "絵理子「..." starts a new segment.
             if let Some(last_punc_pos) = buf.rfind(['。', '！', '？', '」', '』']) {
-                let punc_char_len = buf[last_punc_pos..].chars().next().map_or(0, |c| c.len_utf8());
+                let punc_char_len = buf[last_punc_pos..]
+                    .chars()
+                    .next()
+                    .map_or(0, |c| c.len_utf8());
                 let after_punc = &buf[last_punc_pos + punc_char_len..];
                 if !after_punc.contains('\n') {
-                    let chars_after: Vec<char> = after_punc.chars().filter(|c| !c.is_whitespace()).collect();
+                    let chars_after: Vec<char> =
+                        after_punc.chars().filter(|c| !c.is_whitespace()).collect();
                     if chars_after.is_empty()
                         || ((1..=12).contains(&chars_after.len())
-                            && !chars_after.iter().any(|&c| matches!(c, '、' | '!' | '?' | '.' | ',')))
+                            && !chars_after
+                                .iter()
+                                .any(|&c| matches!(c, '、' | '!' | '?' | '.' | ',')))
                     {
                         let split_idx = last_punc_pos + punc_char_len;
                         buf.insert(split_idx, '\n');
+                        if let Some(orig_punc_pos) = orig_buf.rfind(['。', '！', '？', '」', '』'])
+                        {
+                            let orig_punc_len = orig_buf[orig_punc_pos..]
+                                .chars()
+                                .next()
+                                .map_or(0, |c| c.len_utf8());
+                            orig_buf.insert(orig_punc_pos + orig_punc_len, '\n');
+                        }
                     }
                 }
             }
         }
+
         if matches!(ch, '」' | '』') {
             prev_is_close_quote = true;
         } else if !ch.is_whitespace() {
@@ -272,26 +330,44 @@ fn normalize(raw: &str) -> Normalized {
             last_sig = Some(ch);
         }
         buf.push(ch);
+        orig_buf.push(orig_ch);
     }
 
-    let mut n = Normalized { key: String::new(), seg_starts: vec![], seg_quoted: vec![], names: vec![], weight: 0.0 };
-    for line in buf.split('\n') {
-        let mut line = line.trim();
+    let mut n = Normalized {
+        key: String::new(),
+        seg_starts: Vec::new(),
+        seg_quoted: Vec::new(),
+        seg_orig: Vec::new(),
+        names: Vec::new(),
+        meaningful: 0,
+        weight: 0.0,
+    };
+
+    for (raw_line, orig_line) in buf.split('\n').zip(orig_buf.split('\n')) {
+        let orig_trimmed = orig_line.trim();
+        let mut line = raw_line.trim();
         if let Some(rest) = line.strip_prefix('【') {
             if let Some(end) = rest.find('】') {
                 let name: String = rest[..end].chars().filter(|c| !c.is_whitespace()).collect();
-                if !name.is_empty() {
+                if !name.is_empty() && name.chars().count() <= 16 {
                     n.names.push(name);
                 }
                 line = rest[end + '】'.len_utf8()..].trim_start();
             }
         } else if let Some(q_idx) = line.find(['「', '『']) {
-            // Unbracketed speaker name directly preceding quote (e.g. 柊一郎「...」 or 妙花「...」)
+            // Unbracketed speaker name directly preceding quote (e.g. 小倉朝日「...」, 桜小路ルナ「...」)
+            // Matched purely by structure (1..=12 non-punctuation chars), regardless of kanji weight.
             if q_idx > 0 {
                 let prefix = &line[..q_idx];
-                let prefix_chars: Vec<char> = prefix.chars().filter(|c| !c.is_whitespace()).collect();
+                let prefix_chars: Vec<char> =
+                    prefix.chars().filter(|c| !c.is_whitespace()).collect();
                 if (1..=12).contains(&prefix_chars.len())
-                    && !prefix_chars.iter().any(|&c| matches!(c, '。' | '、' | '！' | '？' | '!' | '?' | '.' | ','))
+                    && !prefix_chars.iter().any(|&c| {
+                        matches!(
+                            c,
+                            '。' | '、' | '！' | '？' | '!' | '?' | '.' | ',' | '…' | '―' | '—'
+                        )
+                    })
                 {
                     let name: String = prefix_chars.into_iter().collect();
                     n.names.push(name);
@@ -301,59 +377,112 @@ fn normalize(raw: &str) -> Normalized {
         }
         let quoted = line.contains(['「', '『']);
         let start = n.key.len();
-        n.key.extend(line.chars().filter(|&c| !c.is_whitespace() && !matches!(c, '「' | '」' | '『' | '』')));
+        n.key.extend(
+            line.chars()
+                .filter(|&c| !c.is_whitespace() && !matches!(c, '「' | '」' | '『' | '』')),
+        );
         if n.key.len() > start {
             n.seg_starts.push(start);
             n.seg_quoted.push(quoted);
+            n.seg_orig.push(orig_trimmed.to_string());
         }
     }
+
+    n.meaningful = meaningful_len(&n.key);
     n.weight = weight_of(&n.key);
     n
 }
 
-fn starts_with_speaker_before_quote(s: &str) -> bool {
-    let line = s.split('\n').next().unwrap_or("");
+fn extract_speaker_prefix(s: &str) -> Option<String> {
+    let line = s.split('\n').next().unwrap_or("").trim();
     if let Some(rest) = line.strip_prefix('【') {
         if let Some(end) = rest.find('】') {
-            let name_chars = rest[..end].chars().filter(|c| !c.is_whitespace()).count();
-            return (1..=16).contains(&name_chars);
+            let name: String = rest[..end].chars().filter(|c| !c.is_whitespace()).collect();
+            let len = name.chars().count();
+            if (1..=16).contains(&len) {
+                return Some(name);
+            }
         }
     }
     if let Some(q_idx) = line.find(['「', '『']) {
         if q_idx > 0 {
             let prefix = &line[..q_idx];
-            let prefix_chars: Vec<char> = prefix.chars().filter(|c| !c.is_whitespace()).collect();
+            let prefix_chars: Vec<char> =
+                prefix.chars().filter(|c| !c.is_whitespace()).collect();
             if (1..=12).contains(&prefix_chars.len())
                 && !prefix_chars.iter().any(|&c| {
                     matches!(
                         c,
-                        '。' | '、' | '！' | '？' | '!' | '?' | '.' | ',' | '「' | '」' | '『' | '』' | '…' | '―' | '—'
+                        '。' | '、'
+                            | '！'
+                            | '？'
+                            | '!'
+                            | '?'
+                            | '.'
+                            | ','
+                            | '「'
+                            | '」'
+                            | '『'
+                            | '』'
+                            | '…'
+                            | '―'
+                            | '—'
                     )
                 })
             {
-                return true;
+                return Some(prefix_chars.into_iter().collect());
             }
         }
     }
-    false
+    None
 }
 
-/// Structural-only splitter for single-event concatenated skip dumps (never splits by character length).
-/// Returns `Some((suppressed_prefix_turns, final_landing_turn))` when a single hook emission contains:
-/// - 3+ distinct turns where at least 2 are dialogue turns (`「...」` / `『...』`), OR
-/// - 3+ speaker-tagged turns (`【Name】` / `Name「`).
-pub fn split_multiturn_skip_dump(raw: &str) -> Option<(String, String)> {
+fn is_standalone_quoted_turn(turn: &str) -> bool {
+    let t = turn.trim();
+    let body = if let Some(rest) = t.strip_prefix('【') {
+        match rest.find('】') {
+            Some(end) => rest[end + '】'.len_utf8()..].trim_start(),
+            None => t,
+        }
+    } else if extract_speaker_prefix(t).is_some() {
+        match t.find(['「', '『']) {
+            Some(idx) => &t[idx..],
+            None => t,
+        }
+    } else {
+        t
+    };
+
+    let starts_q = body.starts_with(['「', '『']);
+    let ends_q = body.ends_with(['」', '』']);
+    if !(starts_q && ends_q) {
+        return false;
+    }
+    // Require >= 4 meaningful chars inside the quote so short inline words like 「赤」「青」 don't count.
+    meaningful_len(body) >= 4
+}
+
+/// Structural-only splitter for single-event concatenated skip dumps (never splits by char count).
+///
+/// - In `Live` mode (`in_active_skip == false`): strictly requires 3+ standalone dialogue turns
+///   (immune to inline quotes like `「赤」「青」「黄」の三色があった。`) OR 3+ speaker-tagged turns
+///   (with >= 2 distinct speakers) OR 3+ turns with >= 2 standalone quoted turns + >= 2 speaker turns.
+///   Never splits multi-paragraph NVL/ADV narration in `Live` mode!
+/// - During an active skip (`in_active_skip == true`, i.e. `ctrl_held || Mode::SkipWave`):
+///   also splits 2-turn `flush_delay` batches and 4+ newline-separated narration sentences.
+pub fn split_multiturn_skip_dump(raw: &str, in_active_skip: bool) -> Option<(String, String)> {
     let clean_lf = raw.replace("\r\n", "\n").replace('\r', "\n");
     let mut buf = String::with_capacity(clean_lf.len() + 16);
     let mut quote_depth = 0usize;
-    let mut turn_has_speaker = starts_with_speaker_before_quote(clean_lf.trim_start());
+    let mut turn_has_speaker = extract_speaker_prefix(clean_lf.trim_start()).is_some();
 
     for (idx, ch) in clean_lf.char_indices() {
         buf.push(ch);
         if ch == '\n' {
             quote_depth = 0;
-            let rest = clean_lf[idx + ch.len_utf8()..].trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
-            turn_has_speaker = starts_with_speaker_before_quote(rest);
+            let rest = clean_lf[idx + ch.len_utf8()..]
+                .trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
+            turn_has_speaker = extract_speaker_prefix(rest).is_some();
             continue;
         }
         if matches!(ch, '「' | '『') {
@@ -365,12 +494,14 @@ pub fn split_multiturn_skip_dump(raw: &str) -> Option<(String, String)> {
             if quote_depth == 0 {
                 let rest = &clean_lf[idx + ch.len_utf8()..];
                 let trimmed = rest.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
-                if !trimmed.is_empty() && !trimmed.starts_with('\n') {
-                    let next_is_quote_or_bracket = trimmed.starts_with(['「', '『', '【']);
-                    let next_is_speaker = starts_with_speaker_before_quote(trimmed);
-                    if next_is_quote_or_bracket || next_is_speaker || turn_has_speaker {
-                        buf.push('\n');
-                        turn_has_speaker = next_is_speaker || trimmed.starts_with('【');
+                if let Some(first_next) = trimmed.chars().next() {
+                    if first_next != '\n' && !is_inline_quote_follower(first_next) {
+                        let next_is_quote_or_bracket = matches!(first_next, '「' | '『' | '【');
+                        let next_is_speaker = extract_speaker_prefix(trimmed).is_some();
+                        if next_is_quote_or_bracket || next_is_speaker || turn_has_speaker {
+                            buf.push('\n');
+                            turn_has_speaker = next_is_speaker || first_next == '【';
+                        }
                     }
                 }
             }
@@ -380,7 +511,7 @@ pub fn split_multiturn_skip_dump(raw: &str) -> Option<(String, String)> {
             let rest = &clean_lf[idx + ch.len_utf8()..];
             let trimmed = rest.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
             if !trimmed.is_empty() && !trimmed.starts_with('\n') {
-                let next_is_speaker = starts_with_speaker_before_quote(trimmed);
+                let next_is_speaker = extract_speaker_prefix(trimmed).is_some();
                 if trimmed.starts_with(['「', '『', '【']) || next_is_speaker {
                     buf.push('\n');
                     turn_has_speaker = next_is_speaker || trimmed.starts_with('【');
@@ -390,25 +521,38 @@ pub fn split_multiturn_skip_dump(raw: &str) -> Option<(String, String)> {
     }
 
     let mut turns: Vec<&str> = Vec::new();
-    let mut quoted_turns = 0usize;
+    let mut standalone_quoted = 0usize;
     let mut speaker_turns = 0usize;
+    let mut distinct_speakers: HashSet<String> = HashSet::new();
+    let mut sentence_ending_lines = 0usize;
 
     for line in buf.split('\n') {
         let t = line.trim();
         if t.is_empty() {
             continue;
         }
-        if t.contains(['「', '『']) && t.contains(['」', '』']) {
-            quoted_turns += 1;
+        if is_standalone_quoted_turn(t) {
+            standalone_quoted += 1;
         }
-        if starts_with_speaker_before_quote(t) {
+        if let Some(sp) = extract_speaker_prefix(t) {
             speaker_turns += 1;
+            distinct_speakers.insert(sp);
+        }
+        if t.ends_with(['。', '！', '？', '」', '』', '…']) && meaningful_len(t) >= 4 {
+            sentence_ending_lines += 1;
         }
         turns.push(t);
     }
 
-    let is_multiturn_dump = (turns.len() >= 3 && quoted_turns >= 2) || speaker_turns >= 3;
-    if !is_multiturn_dump {
+    let live_dump = (turns.len() >= 3 && standalone_quoted >= 3)
+        || (speaker_turns >= 3 && distinct_speakers.len() >= 2)
+        || (turns.len() >= 3 && standalone_quoted >= 2 && speaker_turns >= 2);
+
+    let active_skip_dump = in_active_skip
+        && ((turns.len() >= 2 && (standalone_quoted >= 1 || speaker_turns >= 1))
+            || (turns.len() >= 4 && sentence_ending_lines >= 3));
+
+    if !live_dump && !active_skip_dump {
         return None;
     }
 
@@ -423,6 +567,7 @@ pub fn split_multiturn_skip_dump(raw: &str) -> Option<(String, String)> {
 struct Entry {
     seq: u64,
     key: String,
+    meaningful: usize,
     weight: f32,
 }
 
@@ -435,203 +580,228 @@ struct History {
 
 impl History {
     fn new(cap: usize) -> Self {
-        Self { ring: VecDeque::with_capacity(cap), cap, next_seq: 0 }
+        Self {
+            ring: VecDeque::with_capacity(cap),
+            cap,
+            next_seq: 0,
+        }
     }
-    fn push(&mut self, key: String, weight: f32) -> u64 {
+
+    fn clear(&mut self) {
+        self.ring.clear();
+        self.next_seq = 0;
+    }
+
+    fn push(&mut self, key: String, meaningful: usize, weight: f32) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
         if self.ring.len() == self.cap {
             self.ring.pop_front();
         }
-        self.ring.push_back(Entry { seq, key, weight });
+        self.ring.push_back(Entry {
+            seq,
+            key,
+            meaningful,
+            weight,
+        });
         seq
     }
+
     fn tail(&self) -> Option<u64> {
         self.ring.back().map(|e| e.seq)
     }
+
+    fn export_keys(&self, max: usize) -> Vec<String> {
+        let skip = self.ring.len().saturating_sub(max);
+        self.ring.iter().skip(skip).map(|e| e.key.clone()).collect()
+    }
 }
 
-// ───────────────────────────── analysis ─────────────────────────────
+// ───────────────────────────── history analysis ─────────────────────────────
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 struct Hit {
     start: usize,
     end: usize,
     seq: u64,
+    meaningful: usize,
 }
 
 #[derive(Debug, Default)]
-struct Analysis {
-    covered_w: f32,
-    residual_w: f32,
-    suffix_novel: bool,
-    exact: Vec<u64>,
-    contained_in: Vec<u64>,
-    chain: Vec<Hit>,
-    chain_hard: bool,
-    seg_fully_covered: Vec<bool>,
-    labels: Vec<String>,
+struct HistoryMatch {
+    /// Exact key matches in history (sorted by seq ascending).
+    exact_seqs: Vec<u64>,
+    /// Distinct non-nested historical line matches (M).
+    match_count: usize,
+    /// Distinct non-nested matches with >= 10 meaningful chars.
+    long_match_count: usize,
+    /// Union-covered meaningful chars divided by effective meaningful chars (R).
+    coverage_ratio: f32,
+    /// Highest history `seq` among all non-nested hits.
+    max_hit_seq: Option<u64>,
+    /// If `Some(text)`, this candidate is an NVL cumulative page append (`tail` + new trailing segment).
+    nvl_novel_tail: Option<String>,
 }
 
-impl Analysis {
-    fn is_dump(&self) -> bool {
-        (self.chain.len() >= 2 && self.chain_hard) || self.chain.len() >= 3
-    }
-    fn is_repeat(&self, cfg: &Config) -> bool {
-        !self.exact.is_empty()
-            || !self.contained_in.is_empty()
-            || (self.covered_w > 0.0 && self.covered_w / (self.covered_w + self.residual_w) >= cfg.repeat_cover_ratio)
-    }
-    fn anchors(&self) -> Vec<u64> {
-        if !self.exact.is_empty() {
-            self.exact.clone()
-        } else if let (Some(f), Some(l)) = (self.chain.first(), self.chain.last()) {
-            vec![f.seq, l.seq]
-        } else {
-            self.contained_in.clone()
-        }
-    }
-}
+const MAX_HITS_CAP: usize = 256;
 
-fn analyze(n: &Normalized, hist: &History, names: &HashSet<String>, cfg: &Config) -> Analysis {
-    let mut a = Analysis::default();
+fn analyze_history(n: &Normalized, hist: &History, names: &HashSet<String>) -> HistoryMatch {
+    let mut out = HistoryMatch::default();
     let mut hits: Vec<Hit> = Vec::new();
 
-    // Overlapping search: every occurrence of every entry (no automaton shadowing).
     for e in &hist.ring {
         if e.key == n.key {
-            a.exact.push(e.seq);
+            out.exact_seqs.push(e.seq);
         }
-        if e.weight >= cfg.pattern_min_weight {
+        // Substring matching requires >= 6 meaningful chars OR weight >= 8.0 (e.g. 4 kanji).
+        // Shorter 4..=5 kana phrases (そうだね / ありがとう) only match whole segments so they
+        // never false-positive when embedded inside a brand-new long monologue.
+        if e.meaningful >= 6 || e.weight >= 8.0 {
             for (pos, _) in n.key.match_indices(e.key.as_str()) {
-                hits.push(Hit { start: pos, end: pos + e.key.len(), seq: e.seq });
+                hits.push(Hit {
+                    start: pos,
+                    end: pos + e.key.len(),
+                    seq: e.seq,
+                    meaningful: e.meaningful,
+                });
+                if hits.len() >= MAX_HITS_CAP {
+                    break;
+                }
             }
-            if n.weight >= cfg.contained_min_weight && e.key.len() > n.key.len() && e.key.contains(n.key.as_str()) {
-                a.contained_in.push(e.seq);
-            }
-        } else {
+        } else if e.meaningful >= 4 {
             for i in 0..n.seg_count() {
                 let r = n.seg_range(i);
                 if &n.key[r.clone()] == e.key.as_str() {
-                    hits.push(Hit { start: r.start, end: r.end, seq: e.seq });
+                    hits.push(Hit {
+                        start: r.start,
+                        end: r.end,
+                        seq: e.seq,
+                        meaningful: e.meaningful,
+                    });
+                    if hits.len() >= MAX_HITS_CAP {
+                        break;
+                    }
                 }
             }
         }
+        if hits.len() >= MAX_HITS_CAP {
+            break;
+        }
     }
 
-    // Drop hits strictly nested inside a longer hit (keep same-range duplicates).
+    if hits.is_empty() {
+        return out;
+    }
+
+    // Drop hits strictly nested inside a longer hit.
     let all = hits.clone();
-    hits.retain(|h| !all.iter().any(|g| g.start <= h.start && h.end <= g.end && (g.end - g.start) > (h.end - h.start)));
+    hits.retain(|h| {
+        !all.iter().any(|g| {
+            g.start <= h.start && h.end <= g.end && (g.end - g.start) > (h.end - h.start)
+        })
+    });
     hits.sort_by_key(|h| (h.start, h.end, h.seq));
 
+    // Deduplicate identical byte ranges (keeping the most recent seq) so one repeated line
+    // in history never inflates match_count M from 1 to 2.
+    let mut dedup_hits: Vec<Hit> = Vec::with_capacity(hits.len());
+    for h in hits {
+        if let Some(last) = dedup_hits.last_mut() {
+            if last.start == h.start && last.end == h.end {
+                if h.seq > last.seq {
+                    *last = h;
+                }
+                continue;
+            }
+        }
+        dedup_hits.push(h);
+    }
+
+    out.match_count = dedup_hits.len();
+    out.long_match_count = dedup_hits.iter().filter(|h| h.meaningful >= 10).count();
+    out.max_hit_seq = dedup_hits.iter().map(|h| h.seq).max();
+
+    // Range-union coverage over `n.key`.
     let mut covered = vec![false; n.key.len()];
-    for h in &hits {
+    for h in &dedup_hits {
         covered[h.start..h.end].fill(true);
     }
 
-    let (chain, hard) = best_chain(&hits, n, cfg);
-    a.chain = chain;
-    a.chain_hard = hard;
-
-    // Per-segment residual.
     let cnt = n.seg_count();
-    let mut seg_runs: Vec<Vec<Range<usize>>> = Vec::with_capacity(cnt);
-    let mut any_cov = vec![false; cnt];
-    for (i, cov) in any_cov.iter_mut().enumerate() {
-        let r = n.seg_range(i);
-        let mut runs = Vec::new();
-        let mut open: Option<usize> = None;
-        for (off, ch) in n.key[r.clone()].char_indices() {
-            let b = r.start + off;
-            if covered[b] {
-                *cov = true;
-                a.covered_w += char_weight(ch);
-                if let Some(s) = open.take() {
-                    runs.push(s..b);
-                }
-            } else if open.is_none() {
-                open = Some(b);
-            }
-        }
-        if let Some(s) = open {
-            runs.push(s..r.end);
-        }
-        seg_runs.push(runs);
-    }
-
-    let dump_ctx = a.is_dump();
-    a.seg_fully_covered = vec![false; cnt];
+    let mut seg_cov_chars = vec![0usize; cnt];
+    let mut seg_total_chars = vec![0usize; cnt];
     for i in 0..cnt {
         let r = n.seg_range(i);
-        let runs = &seg_runs[i];
-        let mut seg_res = 0.0;
-        for run in runs {
-            let text = &n.key[run.clone()];
-            let w = weight_of(text);
-            if w <= 0.0 {
-                continue;
-            }
-            let core = text.trim_matches(|c: char| char_weight(c) == 0.0);
-            if names.contains(core) || n.names.iter().any(|x| x == core) {
-                continue;
-            }
-            let at_start = run.start == r.start;
-            let at_end = run.end == r.end;
-            let whole = at_start && at_end;
-            let neighbour = (i > 0 && any_cov[i - 1]) || (i + 1 < cnt && any_cov[i + 1]);
-            let label = dump_ctx
-                && w <= cfg.label_max_weight
-                && ((whole && !n.seg_quoted[i] && neighbour) || (at_start && !whole && runs.len() == 1));
-            if label {
-                a.labels.push(core.to_string());
-                continue;
-            }
-            if at_end && !at_start && any_cov[i] && w >= cfg.suffix_novel_min_weight {
-                a.suffix_novel = true;
-            }
-            seg_res += w;
-        }
-        a.residual_w += seg_res;
-        a.seg_fully_covered[i] = any_cov[i] && seg_res == 0.0;
-    }
-    a
-}
-
-/// Longest chain of hits whose history seqs step by exactly ±1 (one direction),
-/// left to right, separated only by light gaps (labels / punctuation).
-fn best_chain(hits: &[Hit], n: &Normalized, cfg: &Config) -> (Vec<Hit>, bool) {
-    let Some(&first) = hits.first() else { return (vec![], false) };
-    let mut best = vec![first];
-    for dir in [1i64, -1] {
-        let k = hits.len();
-        let mut len = vec![1usize; k];
-        let mut prev = vec![usize::MAX; k];
-        for j in 0..k {
-            for i in 0..j {
-                let (a, b) = (hits[i], hits[j]);
-                if a.end <= b.start
-                    && b.seq as i64 - a.seq as i64 == dir
-                    && len[i] + 1 > len[j]
-                    && weight_of(&n.key[a.end..b.start]) <= cfg.label_max_weight
-                {
-                    len[j] = len[i] + 1;
-                    prev[j] = i;
+        for (off, ch) in n.key[r.clone()].char_indices() {
+            if char_weight(ch) > 0.0 {
+                seg_total_chars[i] += 1;
+                if covered[r.start + off] {
+                    seg_cov_chars[i] += 1;
                 }
             }
         }
-        let (mut j, &l) = len.iter().enumerate().max_by_key(|&(_, l)| *l).unwrap();
-        if l > best.len() {
-            let mut chain = vec![hits[j]];
-            while prev[j] != usize::MAX {
-                j = prev[j];
-                chain.push(hits[j]);
+    }
+
+    // Exclude standalone speaker-name lines (e.g. `桜小路ルナ\n「……そうね」`) from denominator
+    // when computing dump coverage R, regardless of kanji weight.
+    let mut covered_total = 0usize;
+    let mut effective_total = 0usize;
+    for i in 0..cnt {
+        let r = n.seg_range(i);
+        let seg_str = &n.key[r];
+        let is_known_name = names.contains(seg_str) || n.names.iter().any(|x| x == seg_str);
+        let next_is_covered_quote =
+            i + 1 < cnt && n.seg_quoted[i + 1] && seg_cov_chars[i + 1] > 0;
+        let is_standalone_speaker_label = out.match_count >= 2
+            && !n.seg_quoted[i]
+            && seg_cov_chars[i] == 0
+            && seg_total_chars[i] <= 10
+            && !seg_str.contains(['。', '！', '？'])
+            && next_is_covered_quote;
+
+        if is_known_name || is_standalone_speaker_label {
+            continue;
+        }
+        covered_total += seg_cov_chars[i];
+        effective_total += seg_total_chars[i];
+    }
+
+    out.coverage_ratio = if effective_total == 0 {
+        if covered_total > 0 { 1.0 } else { 0.0 }
+    } else {
+        (covered_total as f32 / effective_total as f32).min(1.0)
+    };
+
+    // NVL cumulative page-append check:
+    // If >= 2 segments, the final segment is completely novel (>= 4 meaningful chars),
+    // and the preceding matched segments end right at `hist.tail()` in forward order,
+    // this is an NVL page append (L1\nL2\nL3\nNewLine4) rather than a backlog dump.
+    if cnt >= 2 {
+        if let Some(tail_seq) = hist.tail() {
+            let last_i = cnt - 1;
+            let last_is_novel = seg_cov_chars[last_i] == 0 && seg_total_chars[last_i] >= 4;
+            if last_is_novel {
+                let last_seg_start = n.seg_starts[last_i];
+                let prefix_hits: Vec<&Hit> =
+                    dedup_hits.iter().filter(|h| h.end <= last_seg_start).collect();
+                let hits_tail = prefix_hits.last().is_some_and(|h| h.seq == tail_seq);
+                let forward_order = prefix_hits.windows(2).all(|w| w[0].seq < w[1].seq);
+                if hits_tail && forward_order {
+                    // Collect all trailing contiguous novel segments (usually just `last_i`).
+                    let mut first_novel = last_i;
+                    while first_novel > 0 && seg_cov_chars[first_novel - 1] == 0 {
+                        first_novel -= 1;
+                    }
+                    let novel_text = n.seg_orig[first_novel..cnt].join("\n");
+                    if !novel_text.trim().is_empty() {
+                        out.nvl_novel_tail = Some(novel_text);
+                    }
+                }
             }
-            chain.reverse();
-            best = chain;
         }
     }
-    let hard = best.windows(2).all(|w| n.seg_of(w[0].end - 1) < n.seg_of(w[1].start));
-    (best, hard)
+
+    out
 }
 
 // ───────────────────────────── detector ─────────────────────────────
@@ -639,35 +809,35 @@ fn best_chain(hits: &[Hit], n: &Normalized, cfg: &Config) -> (Vec<Hit>, bool) {
 #[derive(Debug)]
 enum Mode {
     Live,
-    Pending { cand: Candidate, key: String, weight: f32, anchor: u64, deadline: Instant },
-    Backlog { cursor: u64, last: Instant, entered_by_reverse: bool },
+    /// Brief 150ms hold used ONLY for older 6..=13 char exact repeats in Live mode
+    /// (catches Kirikiri/BGI line-by-line bursts without blocking repeated phrases like 「おはようございます」).
+    Pending {
+        cand: Candidate,
+        key: String,
+        meaningful: usize,
+        weight: f32,
+        deadline: Instant,
+    },
+    /// Active fast-skip wave (pace-triggered, Ctrl-triggered, or SkipDump-triggered).
+    /// Holds only the latest candidate as the landing line; suppresses superseded lines as `SkipBurst`.
+    SkipWave {
+        landing: Candidate,
+        landing_key: String,
+        landing_meaningful: usize,
+        landing_weight: f32,
+        deadline: Instant,
+        burst_count: usize,
+    },
+    /// Actively scrolling/viewing backlog; suppresses any repeat until a novel line arrives or timeout expires.
+    BacklogSession {
+        last_at: Instant,
+    },
 }
 
 #[derive(Debug)]
 struct Emitted {
     key: String,
-    seq: u64,
     at: Instant,
-    novel: bool,
-}
-
-#[derive(Debug)]
-struct SkipTail {
-    cand: Candidate,
-    key: String,
-    deadline: Instant,
-}
-
-#[derive(Debug, Default)]
-struct ThreadStats {
-    novel: u32,
-    recent: VecDeque<bool>,
-}
-
-enum Class {
-    Novel,
-    Repeat,
-    Other,
 }
 
 #[derive(Debug)]
@@ -676,15 +846,9 @@ pub struct BacklogDetector {
     history: History,
     mode: Mode,
     names: HashSet<String>,
-    threads: HashMap<ThreadKey, ThreadStats>,
     primary_thread: Option<ThreadKey>,
     last_emitted: Option<Emitted>,
-    last_event_at: Option<Instant>,
     last_novel_at: Option<Instant>,
-    skip_burst_count: usize,
-    skip_tail: Option<SkipTail>,
-    last_repeat: Option<(u64, Instant)>,
-    last_input_at: Option<Instant>,
     suppressed_ring: VecDeque<Candidate>,
 }
 
@@ -701,50 +865,72 @@ impl BacklogDetector {
             cfg,
             mode: Mode::Live,
             names: HashSet::new(),
-            threads: HashMap::new(),
             primary_thread: None,
             last_emitted: None,
-            last_event_at: None,
             last_novel_at: None,
-            skip_burst_count: 0,
-            skip_tail: None,
-            last_repeat: None,
-            last_input_at: None,
             suppressed_ring: VecDeque::new(),
         }
     }
 
-    /// Updates the backlog and fast-skip flood guard configuration on the fly.
-    pub fn set_filter_config(&mut self, backlog_enabled: bool, skip_enabled: bool, settle_window: Duration) {
-        self.cfg.backlog_filter_enabled = backlog_enabled;
-        self.cfg.skip_filter_enabled = skip_enabled;
-        self.cfg.skip_settle_window = settle_window;
+    pub fn set_config(&mut self, enabled: bool, settle_window: Duration, flush_delay: Duration) {
+        self.cfg.enabled = enabled;
+        self.cfg.settle_window = settle_window;
+        self.cfg.flush_delay = flush_delay;
     }
 
-    /// Updates the fast-skip flood guard configuration on the fly.
-    pub fn set_skip_config(&mut self, enabled: bool, settle_window: Duration) {
-        self.cfg.skip_filter_enabled = enabled;
-        self.cfg.skip_settle_window = settle_window;
+    pub fn set_flush_delay(&mut self, flush_delay: Duration) {
+        self.cfg.flush_delay = flush_delay;
     }
 
-    /// The user-selected dialogue thread; never auto-classified as backlog.
     pub fn set_primary_thread(&mut self, t: Option<ThreadKey>) {
-        self.primary_thread = t;
+        if self.primary_thread != t {
+            self.primary_thread = t;
+            self.reset_transient();
+        }
     }
 
-    /// Wheel-up / PageUp / backlog key while the game window is focused.
-    pub fn on_input(&mut self, at: Instant) {
-        self.last_input_at = Some(at);
+    /// Clears transient state (`mode`, `last_emitted`, `last_novel_at`) without wiping
+    /// loaded per-game history (used when switching threads within the same game).
+    pub fn reset_transient(&mut self) {
+        self.mode = Mode::Live;
+        self.last_emitted = None;
+        self.last_novel_at = None;
     }
 
-    /// Cold-start seeding (e.g. history persisted per game).
+    /// Full session reset (used when detaching or switching to a different game).
+    pub fn reset_session(&mut self) {
+        self.mode = Mode::Live;
+        self.history.clear();
+        self.names.clear();
+        self.last_emitted = None;
+        self.last_novel_at = None;
+        self.suppressed_ring.clear();
+    }
+
+    /// Seeds history from raw dialogue strings (e.g. unit tests or unnormalized logs).
     pub fn seed_history<'a>(&mut self, lines: impl IntoIterator<Item = &'a str>) {
         for l in lines {
             let n = normalize(l);
             if !n.key.is_empty() {
-                self.history.push(n.key, n.weight);
+                self.history.push(n.key, n.meaningful, n.weight);
             }
         }
+    }
+
+    /// Seeds history directly from pre-normalized keys persisted in `flood_history.json`.
+    pub fn seed_history_keys<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>) {
+        for k in keys {
+            if !k.is_empty() {
+                let m = meaningful_len(k);
+                let w = weight_of(k);
+                self.history.push(k.to_string(), m, w);
+            }
+        }
+    }
+
+    /// Exports up to `max` most recent normalized keys for per-game persistence.
+    pub fn export_history_keys(&self, max: usize) -> Vec<String> {
+        self.history.export_keys(max)
     }
 
     /// Recovery hatch: take back the most recently suppressed line.
@@ -752,152 +938,243 @@ impl BacklogDetector {
         self.suppressed_ring.pop_back()
     }
 
-    pub fn thread_role(&self, t: ThreadKey) -> ThreadRole {
-        if self.primary_thread == Some(t) {
-            return ThreadRole::Primary;
-        }
-        match self.threads.get(&t) {
-            None => ThreadRole::Unknown,
-            Some(st) if st.novel > 0 => ThreadRole::Primary,
-            Some(st) if st.recent.len() >= self.cfg.thread_min_events => {
-                let hits = st.recent.iter().filter(|&&r| r).count() as f32;
-                if hits / st.recent.len() as f32 >= self.cfg.thread_match_ratio {
-                    ThreadRole::Backlog
-                } else {
-                    ThreadRole::Unknown
-                }
-            }
-            Some(_) => ThreadRole::Unknown,
-        }
+    /// Gap threshold for entering `SkipWave` on Line 2 in `Live` mode.
+    /// Capped at `200ms` so fast manual clicking is never misclassified even on high `flush_delay`.
+    fn burst_entry_window(&self) -> Duration {
+        (self.cfg.flush_delay + Duration::from_millis(60))
+            .clamp(Duration::from_millis(100), Duration::from_millis(200))
     }
 
-    /// Releases expired held lines and ends idle backlog sessions.
-    pub fn on_tick(&mut self, now: Instant) -> Outcome {
+    /// Continuation / settle window once confirmed inside a `SkipWave` (`burst_count >= 3`,
+    /// `ctrl_held`, or `SkipDump`). Uses `flush_delay` hysteresis so LunaHost jitter never
+    /// prematurely splits an active skip wave.
+    fn wave_settle_window(&self) -> Duration {
+        let min_for_flush =
+            self.cfg.flush_delay.min(Duration::from_millis(200)) + Duration::from_millis(80);
+        self.cfg.settle_window.max(min_for_flush)
+    }
+
+    /// Releases expired `Pending` / `SkipWave` landing lines and ends idle `BacklogSession`s.
+    pub fn on_tick(&mut self, now: Instant, ctrl_held: bool) -> Outcome {
         let mut out = Outcome::default();
-        let (expire_pending, end_backlog) = match &self.mode {
-            Mode::Pending { deadline, .. } => (now >= *deadline, false),
-            Mode::Backlog { last, .. } => (false, now.saturating_duration_since(*last) >= self.cfg.backlog_timeout),
-            Mode::Live => (false, false),
-        };
-        if expire_pending {
-            self.flush_pending(&mut out);
+        enum TickAction {
+            None,
+            FlushPending,
+            EndBacklog,
+            FlushSkipWave,
         }
-        if end_backlog {
-            self.mode = Mode::Live;
-        }
-        if self.skip_tail.as_ref().is_some_and(|t| now >= t.deadline) {
-            if let Some(tail) = self.skip_tail.take() {
-                self.skip_burst_count = 0;
-                if let Some(seq) = self.history.tail() {
-                    self.last_emitted = Some(Emitted {
-                        key: tail.key,
-                        seq,
-                        at: tail.cand.at,
-                        novel: true,
-                    });
+
+        let ctrl_ceiling = (self.wave_settle_window() * 2).max(Duration::from_millis(350));
+        let action = match &self.mode {
+            Mode::Live => TickAction::None,
+            Mode::Pending { deadline, .. } => {
+                if now >= *deadline {
+                    TickAction::FlushPending
+                } else {
+                    TickAction::None
                 }
-                out.emit.push(tail.cand);
             }
+            Mode::BacklogSession { last_at } => {
+                if now.saturating_duration_since(*last_at) >= self.cfg.backlog_timeout {
+                    TickAction::EndBacklog
+                } else {
+                    TickAction::None
+                }
+            }
+            Mode::SkipWave {
+                landing, deadline, ..
+            } => {
+                let quiet = now.saturating_duration_since(landing.at);
+                if (!ctrl_held && now >= *deadline) || (ctrl_held && quiet >= ctrl_ceiling) {
+                    TickAction::FlushSkipWave
+                } else {
+                    TickAction::None
+                }
+            }
+        };
+
+        match action {
+            TickAction::None => {}
+            TickAction::FlushPending => self.flush_pending(&mut out),
+            TickAction::EndBacklog => self.mode = Mode::Live,
+            TickAction::FlushSkipWave => self.flush_skip_wave(&mut out),
         }
+
         out
     }
 
-    pub fn on_line(&mut self, c: Candidate) -> Outcome {
+    pub fn on_line(&mut self, c: Candidate, ctrl_held: bool) -> Outcome {
         let now = c.at;
-        let mut out = self.on_tick(now);
-        let prev_event = self.last_event_at.replace(now);
+        let mut out = self.on_tick(now, ctrl_held);
+
         let n = normalize(&c.text);
         if n.key.is_empty() {
             out.suppressed.push((c, Reason::Empty));
             return out;
         }
-        self.names.extend(n.names.iter().cloned());
 
-        // Gate 0: redraw.
-        if let Some(seq) = self.redraw_of(&n.key, now) {
-            self.last_repeat = Some((seq, now));
-            if let Mode::Backlog { last, .. } = &mut self.mode {
-                *last = now;
+        if !self.cfg.enabled {
+            self.flush_pending(&mut out);
+            self.flush_skip_wave(&mut out);
+            self.mode = Mode::Live;
+            self.accept_emitted(&n.key, n.meaningful, n.weight, now);
+            out.emit.push(c);
+            return out;
+        }
+
+        // Remember explicit speaker names (capped at 256 so set never grows unboundedly).
+        if self.names.len() < 256 {
+            for name in &n.names {
+                if self.names.len() < 256 {
+                    self.names.insert(name.clone());
+                }
+            }
+        }
+
+        // ── Stage 1: Immediate Redraw ────────────────────────────────────────
+        if self.is_redraw(&n.key, now) {
+            if let Mode::BacklogSession { last_at } = &mut self.mode {
+                *last_at = now;
             }
             self.suppress(&mut out, c, Reason::Redraw);
             return out;
         }
 
-        let a = analyze(&n, &self.history, &self.names, &self.cfg);
+        // ── Stage 2 & 3: Order-Independent History Analysis ──────────────────
+        let hm = analyze_history(&n, &self.history, &self.names);
 
-        // When backlog filter is disabled, treat all non-redraw lines as live emissions
-        // (still subject to skip_filter_enabled if active).
-        if !self.cfg.backlog_filter_enabled {
-            self.flush_pending(&mut out);
-            self.mode = Mode::Live;
-            if self.cfg.skip_filter_enabled {
-                self.handle_novel_with_skip_guard(c, &n, &a, now, &mut out);
-            } else {
-                self.accept(&n, &a, now);
-                out.emit.push(c);
+        // NVL cumulative page-append safeguard: if the engine re-emitted the previous page
+        // plus a brand-new trailing line, extract ONLY the novel trailing line and continue.
+        if let Some(novel_tail) = hm.nvl_novel_tail {
+            let tail_norm = normalize(&novel_tail);
+            let tail_cand = Candidate::new(novel_tail, c.thread, now);
+            self.handle_live_or_skip(tail_cand, tail_norm, ctrl_held, now, &mut out);
+            return out;
+        }
+
+        // Stage 2: Multi-line backlog dump (order-independent, runs BEFORE any novelty veto).
+        let is_dump = (hm.match_count >= self.cfg.dump_high_matches
+            && (hm.coverage_ratio >= self.cfg.dump_high_min_coverage || hm.long_match_count >= 3))
+            || (hm.match_count >= self.cfg.dump_min_matches
+                && hm.coverage_ratio >= self.cfg.dump_min_coverage);
+
+        if is_dump {
+            self.discard_held_for_backlog(&mut out, Reason::BacklogDump);
+            self.mode = Mode::BacklogSession { last_at: now };
+            self.suppress(&mut out, c, Reason::BacklogDump);
+            return out;
+        }
+
+        // Stage 3: Single-line history replay.
+        let single_replay =
+            !hm.exact_seqs.is_empty() || (hm.match_count == 1 && hm.coverage_ratio >= 0.95);
+        let in_backlog = matches!(self.mode, Mode::BacklogSession { .. });
+        let in_skip_wave = matches!(self.mode, Mode::SkipWave { .. });
+        let in_pending = matches!(self.mode, Mode::Pending { .. });
+
+        if in_backlog && (single_replay || (hm.match_count >= 1 && hm.coverage_ratio >= 0.50)) {
+            self.mode = Mode::BacklogSession { last_at: now };
+            self.suppress(&mut out, c, Reason::BacklogScroll);
+            return out;
+        }
+
+        if single_replay {
+            let nearest_seq = hm.exact_seqs.last().copied().or(hm.max_hit_seq);
+            let is_recent = self.history.tail().is_some_and(|t| {
+                nearest_seq.is_some_and(|s| t.saturating_sub(s) <= self.cfg.replay_recent_lines)
+            });
+
+            // Skipping into already-read text: suppress as BacklogRun without breaking skip state.
+            if in_skip_wave || ctrl_held {
+                let settle = self.wave_settle_window();
+                if let Mode::SkipWave {
+                    deadline,
+                    burst_count,
+                    ..
+                } = &mut self.mode
+                {
+                    *deadline = now + settle;
+                    *burst_count += 1;
+                }
+                self.suppress(&mut out, c, Reason::BacklogRun);
+                return out;
             }
-            return out;
-        }
 
-        // Gate 1: novelty veto.
-        if a.residual_w >= self.cfg.novel_min_weight || a.suffix_novel {
-            self.note_thread(c.thread, Class::Novel);
-            self.flush_pending(&mut out);
-            self.mode = Mode::Live;
-            if self.cfg.skip_filter_enabled {
-                self.handle_novel_with_skip_guard(c, &n, &a, now, &mut out);
-            } else {
-                self.accept(&n, &a, now);
-                out.emit.push(c);
+            // Second repeat within Pending window -> confirmed Kirikiri/BGI line-by-line burst!
+            if in_pending {
+                self.discard_held_for_backlog(&mut out, Reason::BacklogScroll);
+                self.mode = Mode::BacklogSession { last_at: now };
+                self.suppress(&mut out, c, Reason::BacklogScroll);
+                return out;
             }
-            return out;
-        }
 
-        let repeat = a.is_repeat(&self.cfg);
-        self.note_thread(c.thread, if repeat { Class::Repeat } else { Class::Other });
-
-        // Gate 2: learned secondary backlog thread.
-        if self.thread_role(c.thread) == ThreadRole::Backlog {
-            self.suppress(&mut out, c, Reason::BacklogThread);
-            return out;
-        }
-
-        // Low-information but not a repeat (e.g. a new 「え？」): emit.
-        if !repeat {
-            self.flush_pending(&mut out);
-            self.mode = Mode::Live;
-            if self.cfg.skip_filter_enabled {
-                self.handle_novel_with_skip_guard(c, &n, &a, now, &mut out);
-            } else {
-                self.accept(&n, &a, now);
-                out.emit.push(c);
+            // Immediate suppress: full unique sentence (>= 14 chars) OR recent 1..=4 lines (>= 6 chars).
+            if n.meaningful >= self.cfg.replay_immediate_min_chars
+                || (is_recent && n.meaningful >= self.cfg.replay_recent_min_chars)
+            {
+                self.mode = Mode::BacklogSession { last_at: now };
+                self.suppress(&mut out, c, Reason::BacklogScroll);
+                return out;
             }
-            return out;
+
+            // Older 6..=13 char exact repeat in Live mode (e.g. 「おはようございます」):
+            // hold briefly for 150ms so scroll bursts suppress it with 0 leaks, while standalone
+            // repeated phrases emit cleanly!
+            if n.meaningful >= self.cfg.replay_recent_min_chars {
+                self.mode = Mode::Pending {
+                    cand: c,
+                    key: n.key,
+                    meaningful: n.meaningful,
+                    weight: n.weight,
+                    deadline: now + self.cfg.pending_hold_window,
+                };
+                out.held = true;
+                return out;
+            }
+            // <= 5 meaningful chars (「え？」「ああ」「はい」) in Live mode fall through and emit!
         }
 
-        self.score_repeat(c, &n, &a, prev_event, &mut out);
+        // ── Stage 4 & 5: Novel / Live or Skip Wave ──────────────────────────
+        self.handle_live_or_skip(c, n, ctrl_held, now, &mut out);
         out
     }
 
-    fn handle_novel_with_skip_guard(
+    fn handle_live_or_skip(
         &mut self,
         c: Candidate,
-        n: &Normalized,
-        a: &Analysis,
+        n: Normalized,
+        ctrl_held: bool,
         now: Instant,
         out: &mut Outcome,
     ) {
-        let settle = self.cfg.skip_settle_window;
+        // Any prior Pending repeat (e.g. legit 「おはようございます」) emits in order before novel text.
+        if matches!(self.mode, Mode::Pending { .. }) {
+            self.flush_pending(out);
+        }
+        // Novel text exits BacklogSession immediately.
+        if matches!(self.mode, Mode::BacklogSession { .. }) {
+            self.mode = Mode::Live;
+        }
 
-        // 1. Single-event concatenated multi-turn skip dump (3+ dialogue turns in one flush)
-        if let Some((prefix_dump, last_turn)) = split_multiturn_skip_dump(&c.text) {
-            self.accept(n, a, now);
+        let in_skip_wave = matches!(self.mode, Mode::SkipWave { .. });
+        let in_active_skip = ctrl_held || in_skip_wave;
+
+        // Stage 4: Structural multi-turn concatenated dump splitter (uses pre-speaker-strip `c.raw`).
+        let split_source = if !c.raw.is_empty() { &c.raw } else { &c.text };
+        if let Some((prefix_dump, last_turn)) = split_multiturn_skip_dump(split_source, in_active_skip)
+        {
             self.last_novel_at = Some(now);
-            self.skip_burst_count = self.skip_burst_count.saturating_add(2).max(3);
-
-            if let Some(prev_tail) = self.skip_tail.take() {
-                self.suppress(out, prev_tail.cand, Reason::SkipBurst);
-            }
+            let prev_count = match std::mem::replace(&mut self.mode, Mode::Live) {
+                Mode::SkipWave {
+                    landing,
+                    burst_count,
+                    ..
+                } => {
+                    self.suppress(out, landing, Reason::SkipBurst);
+                    burst_count
+                }
+                _ => 0,
+            };
 
             self.suppress(
                 out,
@@ -906,189 +1183,135 @@ impl BacklogDetector {
             );
 
             let last_norm = normalize(&last_turn);
-            self.skip_tail = Some(SkipTail {
-                cand: Candidate::new(last_turn, c.thread, now),
-                key: last_norm.key,
+            let settle = self.wave_settle_window();
+            self.mode = Mode::SkipWave {
+                landing: Candidate::new(last_turn, c.thread, now),
+                landing_key: last_norm.key,
+                landing_meaningful: last_norm.meaningful,
+                landing_weight: last_norm.weight,
                 deadline: now + settle,
-            });
+                burst_count: prev_count.saturating_add(2).max(3),
+            };
             out.held = true;
             return;
         }
 
-        // 2. Single-turn novel line
-        self.accept(n, a, now);
+        // Stage 5: Pace + Ctrl SkipWave state machine.
         let prev_novel_at = self.last_novel_at.replace(now);
 
-        // Case A: A skip_tail is still waiting (line 3+ of a rapid skip wave, or line after SkipDump)
-        if let Some(prev_tail) = self.skip_tail.take() {
-            self.skip_burst_count += 1;
-            self.suppress(out, prev_tail.cand, Reason::SkipBurst);
-            self.skip_tail = Some(SkipTail {
-                cand: c,
-                key: n.key.clone(),
+        // Case 5A: Already in SkipWave -> suppress prior held line and hold new landing line.
+        if let Mode::SkipWave {
+            landing,
+            burst_count,
+            ..
+        } = std::mem::replace(&mut self.mode, Mode::Live)
+        {
+            self.suppress(out, landing, Reason::SkipBurst);
+            let settle = self.wave_settle_window();
+            self.mode = Mode::SkipWave {
+                landing: c,
+                landing_key: n.key,
+                landing_meaningful: n.meaningful,
+                landing_weight: n.weight,
                 deadline: now + settle,
-            });
+                burst_count: burst_count.saturating_add(1),
+            };
             out.held = true;
             return;
         }
 
-        // Case B: Line 2 arriving within settle window of Line 1 -> hold in skip_tail
-        if prev_novel_at.is_some_and(|prev| now.saturating_duration_since(prev) < settle) {
-            self.skip_burst_count = 2;
-            self.skip_tail = Some(SkipTail {
-                cand: c,
-                key: n.key.clone(),
+        // Case 5B: Physical Ctrl held in game window -> hold even Line 1 so 0 lines leak on Ctrl-skip.
+        if ctrl_held {
+            let settle = self.wave_settle_window();
+            self.mode = Mode::SkipWave {
+                landing: c,
+                landing_key: n.key,
+                landing_meaningful: n.meaningful,
+                landing_weight: n.weight,
                 deadline: now + settle,
-            });
+                burst_count: 1,
+            };
             out.held = true;
             return;
         }
 
-        // Case C: Normal reading pace (Line 1 after quiet gap >= settle) -> emit at 0ms
-        self.skip_burst_count = 1;
+        // Case 5C: Line 2 arriving within burst_entry of Line 1 -> hold briefly (emits if user stops).
+        let burst_entry = self.burst_entry_window();
+        if prev_novel_at.is_some_and(|prev| now.saturating_duration_since(prev) < burst_entry) {
+            self.mode = Mode::SkipWave {
+                landing: c,
+                landing_key: n.key,
+                landing_meaningful: n.meaningful,
+                landing_weight: n.weight,
+                deadline: now + self.cfg.settle_window,
+                burst_count: 2,
+            };
+            out.held = true;
+            return;
+        }
+
+        // Case 5D: Normal live reading -> accept into history and emit at 0ms!
+        self.accept_emitted(&n.key, n.meaningful, n.weight, now);
         out.emit.push(c);
     }
 
-    fn score_repeat(&mut self, c: Candidate, n: &Normalized, a: &Analysis, prev_event: Option<Instant>, out: &mut Outcome) {
-        let cfg = self.cfg.clone();
-        let now = c.at;
-        let tail = self.history.tail();
-        let (reference, has_cursor) = match &self.mode {
-            Mode::Backlog { cursor, .. } => (Some(*cursor), true),
-            Mode::Pending { anchor, .. } => (Some(*anchor), true),
-            Mode::Live => match self.last_repeat {
-                Some((s, at)) if now.saturating_duration_since(at) <= cfg.continuity_window => (Some(s), true),
-                _ => (tail, false),
-            },
+    fn is_redraw(&self, key: &str, now: Instant) -> bool {
+        match &self.mode {
+            Mode::Pending { key: k, .. } if k == key => return true,
+            Mode::SkipWave { landing_key, .. } if landing_key == key => return true,
+            _ => {}
+        }
+        let Some(e) = self.last_emitted.as_ref() else {
+            return false;
         };
-        let anchors = a.anchors();
-        let anchor = match reference {
-            Some(r) => anchors.iter().copied().min_by_key(|&s| (s as i64 - r as i64).abs()),
-            None => anchors.iter().copied().max(),
-        }
-        .or(tail)
-        .unwrap_or(0);
-        let d = reference.map_or(0, |r| anchor as i64 - r as i64);
-        let page = cfg.page_jump as i64;
-        let dump = a.is_dump();
-        let in_backlog = matches!(self.mode, Mode::Backlog { .. });
-        let entered_rev = matches!(self.mode, Mode::Backlog { entered_by_reverse: true, .. });
-        let forward_ok = cfg.suppress_rereads || entered_rev;
-
-        // Inside a backlog session: anything on the current page is suppressed.
-        if in_backlog && (dump || (d.abs() <= page && (d <= 0 || forward_ok))) {
-            self.mode = Mode::Backlog { cursor: anchor, last: now, entered_by_reverse: entered_rev };
-            self.last_repeat = Some((anchor, now));
-            if dump {
-                self.names.extend(a.labels.iter().cloned());
-            }
-            self.suppress(out, c, if dump { Reason::BacklogDump } else { Reason::BacklogScroll });
-            return;
-        }
-
-        let input = self.last_input_at.is_some_and(|t| now.saturating_duration_since(t) <= cfg.input_window);
-        let reverse = d < 0 && -d <= page;
-        let mut s = 0i32;
-        if dump {
-            s += 4;
-        }
-        if has_cursor && d != 0 && d.abs() <= page && (d < 0 || forward_ok) {
-            s += 3;
-        }
-        if self.last_repeat.is_some_and(|(_, t)| now.saturating_duration_since(t) < cfg.burst_window) {
-            s += 2;
-        }
-        if reverse {
-            s += 2;
-        }
-        if input {
-            s += 3;
-        }
-        if tail.is_some_and(|t| anchor as i64 >= t as i64 - cfg.recent_lines as i64) {
-            s += 1;
-        }
-        let last_novel = self.last_emitted.as_ref().is_some_and(|e| e.novel);
-        let quiet = prev_event.is_none_or(|p| now.saturating_duration_since(p) > cfg.isolation_gap);
-        if !dump && last_novel && quiet && !input {
-            s -= 3; // isolated: catchphrase / hesitation pattern
-        }
-        if a.chain.len() >= 2 && !a.chain_hard {
-            s -= 2; // soft joints: hesitation pattern
-        }
-
-        self.last_repeat = Some((anchor, now));
-
-        if s >= cfg.suppress_score {
-            let reason = if dump {
-                Reason::BacklogDump
-            } else if reverse {
-                Reason::BacklogScroll
-            } else {
-                Reason::BacklogRun
-            };
-            if let Mode::Pending { cand, .. } = std::mem::replace(&mut self.mode, Mode::Live) {
-                self.suppress(out, cand, reason);
-            }
-            if dump {
-                self.names.extend(a.labels.iter().cloned());
-            }
-            self.mode = Mode::Backlog { cursor: anchor, last: now, entered_by_reverse: reverse || dump || input || entered_rev };
-            self.suppress(out, c, reason);
-            return;
-        }
-
-        // Not proven: hold briefly; any non-corroborating event flushes in order.
-        self.flush_pending(out);
-        self.mode = Mode::Pending { cand: c, key: n.key.clone(), weight: n.weight, anchor, deadline: now + cfg.hold_window };
-        out.held = true;
+        let recent = now.saturating_duration_since(e.at) < self.cfg.redraw_window;
+        e.key == key && (recent || matches!(self.mode, Mode::BacklogSession { .. }))
     }
 
-    fn redraw_of(&self, key: &str, now: Instant) -> Option<u64> {
-        if let Mode::Pending { key: k, anchor, .. } = &self.mode {
-            if k == key {
-                return Some(*anchor);
-            }
+    fn discard_held_for_backlog(&mut self, out: &mut Outcome, reason: Reason) {
+        match std::mem::replace(&mut self.mode, Mode::Live) {
+            Mode::Pending { cand, .. } => self.suppress(out, cand, reason),
+            Mode::SkipWave { landing, .. } => self.suppress(out, landing, Reason::SkipBurst),
+            Mode::Live | Mode::BacklogSession { .. } => {}
         }
-        if let Some(tail) = &self.skip_tail {
-            if tail.key == key {
-                return self.history.tail().or(Some(0));
-            }
-        }
-        let e = self.last_emitted.as_ref()?;
-        let recent = now.saturating_duration_since(e.at) < self.cfg.redraw_window;
-        (e.key == key && (recent || matches!(self.mode, Mode::Backlog { .. }))).then_some(e.seq)
     }
 
     fn flush_pending(&mut self, out: &mut Outcome) {
-        if !matches!(self.mode, Mode::Pending { .. }) {
-            return;
-        }
-        if let Mode::Pending { cand, key, weight, .. } = std::mem::replace(&mut self.mode, Mode::Live) {
-            let seq = self.history.push(key.clone(), weight);
-            self.last_emitted = Some(Emitted { key, seq, at: cand.at, novel: false });
+        if let Mode::Pending {
+            cand,
+            key,
+            meaningful,
+            weight,
+            ..
+        } = std::mem::replace(&mut self.mode, Mode::Live)
+        {
+            self.accept_emitted(&key, meaningful, weight, cand.at);
             out.emit.push(cand);
         }
     }
 
-    /// Store an emitted novel / low-info line. Fully covered hard segments
-    /// (e.g. NVL page redraw + new sentence) are not stored again.
-    fn accept(&mut self, n: &Normalized, a: &Analysis, now: Instant) {
-        let split = n.seg_count() > 1 && a.seg_fully_covered.iter().any(|&f| f);
-        let seq = if split {
-            let mut last = None;
-            for i in 0..n.seg_count() {
-                if !a.seg_fully_covered[i] {
-                    let k = n.key[n.seg_range(i)].to_string();
-                    let w = weight_of(&k);
-                    last = Some(self.history.push(k, w));
-                }
-            }
-            last.or(self.history.tail())
-        } else {
-            Some(self.history.push(n.key.clone(), n.weight))
-        };
-        if let Some(seq) = seq {
-            self.last_emitted = Some(Emitted { key: n.key.clone(), seq, at: now, novel: true });
+    fn flush_skip_wave(&mut self, out: &mut Outcome) {
+        if let Mode::SkipWave {
+            landing,
+            landing_key,
+            landing_meaningful,
+            landing_weight,
+            ..
+        } = std::mem::replace(&mut self.mode, Mode::Live)
+        {
+            self.accept_emitted(&landing_key, landing_meaningful, landing_weight, landing.at);
+            out.emit.push(landing);
+        }
+    }
+
+    /// Clean-history invariant: ONLY actually emitted lines are recorded into `history` and `last_emitted`.
+    fn accept_emitted(&mut self, key: &str, meaningful: usize, weight: f32, at: Instant) {
+        if !key.is_empty() {
+            self.history.push(key.to_string(), meaningful, weight);
+            self.last_emitted = Some(Emitted {
+                key: key.to_string(),
+                at,
+            });
         }
     }
 
@@ -1099,18 +1322,6 @@ impl BacklogDetector {
         self.suppressed_ring.push_back(c.clone());
         out.suppressed.push((c, reason));
     }
-
-    fn note_thread(&mut self, t: ThreadKey, class: Class) {
-        let window = self.cfg.thread_window;
-        let st = self.threads.entry(t).or_default();
-        if matches!(class, Class::Novel) {
-            st.novel += 1;
-        }
-        st.recent.push_back(matches!(class, Class::Repeat));
-        if st.recent.len() > window {
-            st.recent.pop_front();
-        }
-    }
 }
 
 // ───────────────────────────── tests ─────────────────────────────
@@ -1120,9 +1331,8 @@ mod tests {
     use super::*;
 
     const MAIN: ThreadKey = ThreadKey(1);
-    const SIDE: ThreadKey = ThreadKey(2);
 
-    const STORY: [&str; 30] = [
+    const STORY: [&str; 25] = [
         "「今日はいい天気だね、散歩でもしようか」",
         "「うん、駅前の公園まで歩いてみよう」",
         "二人は並んで坂道をゆっくりと下っていった。",
@@ -1148,11 +1358,6 @@ mod tests {
         "「いいね、ちょうど日陰になってるし」",
         "遠くで子供たちの笑い声が聞こえる。",
         "「こういう休日も悪くないね」",
-        "「また来週も一緒に来ようよ」",
-        "空にはいくつもの白い雲が浮かんでいた。",
-        "「そろそろ帰ろうか、日が暮れてきた」",
-        "「うん、今日は本当に楽しかった」",
-        "夕焼けが街全体を赤く染めていた。",
     ];
 
     struct Sim {
@@ -1165,29 +1370,36 @@ mod tests {
             Self::with(Config::default())
         }
         fn with(cfg: Config) -> Self {
-            Self { det: BacklogDetector::new(cfg), t0: Instant::now() }
+            Self {
+                det: BacklogDetector::new(cfg),
+                t0: Instant::now(),
+            }
         }
         fn at(&self, ms: u64) -> Instant {
             self.t0 + Duration::from_millis(ms)
         }
-        fn line_on(&mut self, ms: u64, thread: ThreadKey, text: &str) -> Outcome {
-            let at = self.at(ms);
-            self.det.on_line(Candidate::new(text, thread, at))
-        }
         fn line(&mut self, ms: u64, text: &str) -> Outcome {
-            self.line_on(ms, MAIN, text)
+            self.det.on_line(Candidate::new(text, MAIN, self.at(ms)), false)
+        }
+        fn line_ctrl(&mut self, ms: u64, text: &str) -> Outcome {
+            self.det.on_line(Candidate::new(text, MAIN, self.at(ms)), true)
+        }
+        fn line_raw(&mut self, ms: u64, raw: &str, cleaned: &str) -> Outcome {
+            self.det
+                .on_line(Candidate::with_raw(raw, cleaned, MAIN, self.at(ms)), false)
         }
         fn tick(&mut self, ms: u64) -> Outcome {
-            let at = self.at(ms);
-            self.det.on_tick(at)
+            self.det.on_tick(self.at(ms), false)
         }
-        /// Live reading: every line must be emitted immediately. Returns last timestamp.
+        fn tick_ctrl(&mut self, ms: u64) -> Outcome {
+            self.det.on_tick(self.at(ms), true)
+        }
         fn read(&mut self, start_ms: u64, gap_ms: u64, lines: &[&str]) -> u64 {
             let mut t = start_ms;
             for (i, l) in lines.iter().enumerate() {
                 t = start_ms + i as u64 * gap_ms;
                 let o = self.line(t, l);
-                assert_eq!(texts(&o.emit), vec![*l], "live line not emitted immediately: {l}");
+                assert_eq!(texts(&o.emit), vec![*l], "live line not emitted at 0ms: {l}");
                 assert!(!o.held && o.suppressed.is_empty());
             }
             t
@@ -1201,358 +1413,294 @@ mod tests {
         o.suppressed.iter().map(|(_, r)| *r).collect()
     }
 
-    // 1 ─ Case 1: multi-line buffer dump.
+    // ── False-Negative Prevention Tests (MUST SUPPRESS) ──
+
     #[test]
-    fn s1_multiline_dump_is_suppressed() {
+    fn fn1_four_kanji_speaker_name_backlog_dump_is_suppressed() {
         let mut s = Sim::new();
-        let t = s.read(0, 2000, &STORY[..8]);
-        let dump = STORY[3..8].join("\n");
+        let l1 = "「……そうね、それが一番いいと思うわ」";
+        let l2 = "「わかりました、すぐにお支度いたします」";
+        let t = s.read(0, 2000, &[l1, l2]);
+
+        // Inline 4-kanji speaker names (weight 8..9 > old label_max_weight 6.0)
+        let dump_inline = format!("桜小路ルナ{}小倉朝日{}", l1, l2);
+        let o = s.line(t + 1000, &dump_inline);
+        assert!(o.emit.is_empty() && !o.held, "inline 4-kanji dump leaked!");
+        assert_eq!(reasons(&o), vec![Reason::BacklogDump]);
+
+        // Separate-line 4-kanji speaker names
+        let dump_lines = format!("桜小路ルナ\n{}\n小倉朝日\n{}", l1, l2);
+        let o2 = s.line(t + 5000, &dump_lines);
+        assert!(o2.emit.is_empty() && !o2.held, "separate-line 4-kanji dump leaked!");
+        assert_eq!(reasons(&o2), vec![Reason::BacklogDump]);
+    }
+
+    #[test]
+    fn fn2_partial_presession_backlog_dump_is_suppressed() {
+        let mut s = Sim::new();
+        let t = s.read(0, 2000, &STORY[..5]);
+        // 1 UI header + 1 pre-session line + 3 known history lines -> M=3, R>=0.35
+        let dump = format!(
+            "バックログ\n「これは起動前に読んでいた古い台詞だよ」\n{}\n{}\n{}",
+            STORY[2], STORY[3], STORY[4]
+        );
+        let o = s.line(t + 1000, &dump);
+        assert!(o.emit.is_empty() && !o.held, "partial pre-session dump leaked!");
+        assert_eq!(reasons(&o), vec![Reason::BacklogDump]);
+    }
+
+    #[test]
+    fn fn3_non_contiguous_out_of_order_backlog_dump_is_suppressed() {
+        let mut s = Sim::new();
+        let t = s.read(0, 2000, &STORY[..10]);
+        let dump = format!("{}\n{}\n{}", STORY[8], STORY[5], STORY[2]);
         let o = s.line(t + 1000, &dump);
         assert!(o.emit.is_empty() && !o.held);
         assert_eq!(reasons(&o), vec![Reason::BacklogDump]);
-        assert!(s.tick(t + 1500).emit.is_empty());
-        // Reading resumes: new line goes straight through.
-        let o = s.line(t + 4000, STORY[8]);
-        assert_eq!(texts(&o.emit), vec![STORY[8]]);
     }
 
-    // 2 ─ Case 2: Kirikiri/BGI line-by-line burst – zero leaks thanks to the hold.
     #[test]
-    fn s2_line_by_line_burst_is_suppressed_without_leak() {
+    fn fn4_single_slow_wheel_up_replay_zero_leak() {
         let mut s = Sim::new();
         let t = s.read(0, 2000, &STORY[..10]);
-        let base = t + 7000;
-        let mut emitted = 0;
-        let mut suppressed = 0;
-        for (k, idx) in (5..=9).rev().enumerate() {
-            let o = s.line(base + k as u64 * 2, STORY[idx]);
-            emitted += o.emit.len();
-            suppressed += o.suppressed.len();
-        }
-        emitted += s.tick(base + 500).emit.len();
-        assert_eq!(emitted, 0, "backlog burst leaked into the hooker");
-        assert_eq!(suppressed, 5);
-        let o = s.line(base + 5000, STORY[10]);
-        assert_eq!(texts(&o.emit), vec![STORY[10]]);
+        // Full sentence (>= 14 chars) scrolled up slowly 10 seconds later -> immediate suppress!
+        let o1 = s.line(t + 10_000, STORY[1]);
+        assert!(o1.emit.is_empty() && !o1.held);
+        assert_eq!(reasons(&o1), vec![Reason::BacklogScroll]);
+
+        // Recent 1..=4 line even if 6..=13 chars -> immediate suppress!
+        let mut s2 = Sim::new();
+        let t2 = s2.read(0, 2000, &[STORY[0], "「わかりました」", STORY[1]]);
+        let o2 = s2.line(t2 + 8000, "「わかりました」");
+        assert!(o2.emit.is_empty() && !o2.held);
+        assert_eq!(reasons(&o2), vec![Reason::BacklogScroll]);
     }
 
-    // 3 ─ Slow wheel scrolling (1 tick/s, no input hook): leaks only the first tick.
     #[test]
-    fn s3_slow_wheel_leaks_only_first_tick() {
+    fn fn5_kirikiri_line_by_line_burst_of_short_phrases_zero_leak() {
         let mut s = Sim::new();
-        let t = s.read(0, 2000, &STORY[..10]);
-        let base = t + 7000;
-        let o = s.line(base, STORY[8]);
-        assert!(o.held);
-        assert_eq!(texts(&s.tick(base + 200).emit), vec![STORY[8]]);
-        for (k, idx) in [7usize, 6, 5, 4].into_iter().enumerate() {
-            let o = s.line(base + 1000 * (k as u64 + 1), STORY[idx]);
-            assert!(o.emit.is_empty(), "tick {k} leaked");
-            assert_eq!(o.suppressed.len(), 1);
-        }
-    }
-
-    // 4 ─ Case 3: quoted flashbacks (one and two quotes) are never muted.
-    #[test]
-    fn s4_quoted_flashbacks_are_emitted() {
-        let mut s = Sim::new();
-        let t = s.read(0, 2000, &STORY[..10]);
-        let one = format!("{}——あの時の言葉が、今も胸の奥に残っている。", STORY[1]);
-        assert_eq!(texts(&s.line(t + 2000, &one).emit), vec![one.as_str()]);
-        let two = format!("{}{}あの日の約束を、僕はまだ覚えている。", STORY[3], STORY[4]);
-        assert_eq!(texts(&s.line(t + 4000, &two).emit), vec![two.as_str()]);
-
-        // The literal short example: 「行くな」「待ってる」——あの言葉が。
-        let mut s = Sim::new();
-        let t = s.read(0, 2000, &["「行くな」", STORY[0], "「待ってる」", STORY[1]]);
-        let lit = "「行くな」「待ってる」——あの言葉が。";
-        assert_eq!(texts(&s.line(t + 2000, lit).emit), vec![lit]);
-    }
-
-    // 5 ─ Hesitation merged into one flowing sentence (JP + EN).
-    #[test]
-    fn s5_hesitation_merge_is_emitted() {
-        let mut s = Sim::new();
-        let frags = ["「ちょっと待ってくれよ」", "「まだ話は終わってない」", "「行かないでほしいんだ」"];
-        let t = s.read(0, 2000, &STORY[..3]);
-        let t = s.read(t + 2000, 2000, &frags);
-        let merged = "「ちょっと待ってくれよ、まだ話は終わってない、行かないでほしいんだ」";
-        let o = s.line(t + 2000, merged);
-        assert!(o.suppressed.is_empty());
-        let mut out = texts(&o.emit).into_iter().map(String::from).collect::<Vec<_>>();
-        out.extend(texts(&s.tick(t + 2300).emit).into_iter().map(String::from));
-        assert_eq!(out, vec![merged.to_string()]);
-
-        let mut s = Sim::new();
-        let t = s.read(0, 2000, &["Hi", "I am", "X"]);
-        let o = s.line(t + 2000, "Hi I am X");
-        assert_eq!(texts(&o.emit), vec!["Hi I am X"]);
-    }
-
-    // 6 ─ Catchphrase repeated ~20 lines later; flushed in order before the next line.
-    #[test]
-    fn s6_catchphrase_later_is_emitted_in_order() {
-        const CATCH: &str = "「俺は絶対に諦めないからな！」";
-        let mut s = Sim::new();
-        let mut script: Vec<&str> = STORY[..5].to_vec();
-        script.push(CATCH);
-        script.extend_from_slice(&STORY[5..24]);
+        let mut script: Vec<&str> = vec!["「おはようございます」", "「わかりました」"];
+        script.extend_from_slice(&STORY[..10]);
         let t = s.read(0, 2000, &script);
-        let o = s.line(t + 2000, CATCH);
-        assert!(o.held && o.emit.is_empty() && o.suppressed.is_empty());
-        // Fast click to a brand-new line before the hold deadline.
-        let o = s.line(t + 2080, STORY[24]);
-        assert_eq!(texts(&o.emit), vec![CATCH, STORY[24]]);
-        assert!(o.suppressed.is_empty());
-    }
-
-    // 7 ─ Ctrl-skip through unread text: every novel line passes with zero delay.
-    #[test]
-    fn s7_skip_through_unread_text_is_emitted() {
-        let mut s = Sim::new();
-        let t = s.read(0, 2000, &STORY[..5]);
-        s.read(t + 2000, 30, &STORY[5..]);
-    }
-
-    // 8 ─ Ctrl-skip through recently read text (load save): policy toggle.
-    #[test]
-    fn s8_skip_through_recent_reread_follows_policy() {
-        let replay = &STORY[5..13];
-
-        let mut s = Sim::new();
-        let t = s.read(0, 2000, &STORY[..20]);
-        let base = t + 5000;
-        let (mut emitted, mut suppressed) = (0, 0);
-        for (k, l) in replay.iter().enumerate() {
-            let o = s.line(base + 30 * k as u64, l);
-            emitted += o.emit.len();
-            suppressed += o.suppressed.len();
-        }
-        emitted += s.tick(base + 1000).emit.len();
-        assert_eq!((emitted, suppressed), (0, replay.len()));
-        assert_eq!(texts(&s.line(base + 3000, STORY[20]).emit), vec![STORY[20]]);
-
-        let mut s = Sim::with(Config { suppress_rereads: false, ..Config::default() });
-        let t = s.read(0, 2000, &STORY[..20]);
-        let base = t + 5000;
-        let mut out: Vec<String> = vec![];
-        for (k, l) in replay.iter().enumerate() {
-            let o = s.line(base + 30 * k as u64, l);
-            assert!(o.suppressed.is_empty());
-            out.extend(o.emit.into_iter().map(|c| c.text));
-        }
-        out.extend(s.tick(base + 1000).emit.into_iter().map(|c| c.text));
-        assert_eq!(out, replay.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-    }
-
-    // 9 ─ Redraws: backlog-close redraw of the current line, and focus redraw in Live.
-    #[test]
-    fn s9_redraws_are_dropped() {
-        let mut s = Sim::new();
-        let t = s.read(0, 2000, &STORY[..10]);
-        let base = t + 7000;
-        for (k, idx) in (6..=8).rev().enumerate() {
-            s.line(base + k as u64 * 2, STORY[idx]);
-        }
-        let o = s.line(base + 300, STORY[9]); // backlog closed -> current line redrawn
-        assert!(o.emit.is_empty());
-        assert_eq!(reasons(&o), vec![Reason::Redraw]);
-        assert_eq!(texts(&s.line(base + 3000, STORY[10]).emit), vec![STORY[10]]);
-
-        let o = s.line(base + 4000, STORY[10]); // focus regained
-        assert!(o.emit.is_empty());
-        assert_eq!(reasons(&o), vec![Reason::Redraw]);
-    }
-
-    // ── Argon fixes ──
-
-    #[test]
-    fn a1_shared_thread_is_never_blacklisted() {
-        let mut s = Sim::new();
-        let t = s.read(0, 2000, &STORY[..15]);
-        let base = t + 5000;
-        for (k, idx) in (3..=14).rev().enumerate() {
-            let o = s.line(base + k as u64 * 3, STORY[idx]);
-            assert!(o.emit.is_empty());
-        }
-        let t = s.read(base + 5000, 2000, &STORY[15..20]);
-        assert_eq!(s.det.thread_role(MAIN), ThreadRole::Primary);
-        let o = s.line(t + 2000, STORY[16]); // legit repeat on the same thread
-        assert!(o.suppressed.is_empty());
-        assert_eq!(texts(&s.tick(t + 2300).emit), vec![STORY[16]]);
+        // Burst of 2 older 6..=13 char phrases spaced 5ms apart -> 0 leaks!
+        let o1 = s.line(t + 5000, "「わかりました」");
+        assert!(o1.emit.is_empty() && o1.held);
+        let o2 = s.line(t + 5005, "「おはようございます」");
+        assert!(o2.emit.is_empty() && !o2.held);
+        assert_eq!(o2.suppressed.len(), 2);
+        assert!(s.tick(t + 5500).emit.is_empty());
     }
 
     #[test]
-    fn a1_secondary_backlog_thread_is_learned_and_demoted() {
-        let mut s = Sim::new();
-        let t = s.read(0, 2000, &STORY[..20]);
-        let base = t + 5000;
-        for (k, idx) in (9..=19).rev().enumerate() {
-            let o = s.line_on(base + k as u64 * 2, SIDE, STORY[idx]);
-            assert!(o.emit.is_empty());
-        }
-        s.tick(base + 500);
-        assert_eq!(s.det.thread_role(SIDE), ThreadRole::Backlog);
-        let o = s.line_on(base + 10_000, SIDE, STORY[2]);
-        assert_eq!(reasons(&o), vec![Reason::BacklogThread]);
-        let fresh = "「これは新しい台詞です、初めて見るよ」";
-        assert_eq!(texts(&s.line_on(base + 12_000, SIDE, fresh).emit), vec![fresh]);
-        assert_eq!(s.det.thread_role(SIDE), ThreadRole::Primary);
-    }
-
-    #[test]
-    fn a2_overlapping_history_matches_use_range_union() {
-        let mut det = BacklogDetector::default();
-        det.seed_history(["今日は朝から雨が降っていた", "雨が降っていたので傘を持って出かけた"]);
-        let n = normalize("今日は朝から雨が降っていたので傘を持って出かけた");
-        let a = analyze(&n, &det.history, &det.names, &det.cfg);
-        assert_eq!(a.residual_w, 0.0);
-        assert!(a.is_repeat(&det.cfg));
-    }
-
-    #[test]
-    fn a3_unbracketed_speaker_names_in_dump_are_labels() {
-        let lines = ["「おはよう、今日は早いね」", "「うん、ちょっと用事があってさ」", "「私も一緒に行っていい？」"];
-        let mut s = Sim::new();
-        let t = s.read(0, 2000, &STORY[..5]);
-        let t = s.read(t + 2000, 2000, &lines);
-        let dump = format!("直哉\n{}\n優美\n{}\n藍\n{}", lines[0], lines[1], lines[2]);
-        let o = s.line(t + 1000, &dump);
-        assert!(o.emit.is_empty());
-        assert_eq!(reasons(&o), vec![Reason::BacklogDump]);
-        assert!(s.det.names.contains("直哉") && s.det.names.contains("藍"));
-    }
-
-    #[test]
-    fn a4_real_world_vn_backlog_dump_without_newlines() {
-        let line1 = "「お嬢様なのに、趣味はおじさんなのか」";
-        let line2 = "「おじさんってぇのは心外だが……まぁそうだな、こいつは家族の影響だろうから、そう言われても仕方がない」";
-        let line3 = "組長は、その辺りに転がっていたボールを拾い上げた。";
-        let dump_from_game = "柊一郎「お嬢様なのに、趣味はおじさんなのか」妙花「おじさんってぇのは心外だが……まぁそうだな、こいつは家族の影響だろうから、そう言われても仕方がない」組長は、その辺りに転がっていたボールを拾い上げた。";
-
-        let mut s = Sim::new();
-        let t = s.read(0, 2000, &[line1, line2, line3]);
-        let o = s.line(t + 1000, dump_from_game);
-        assert!(o.emit.is_empty(), "Real world backlog dump leaked!");
-        assert_eq!(reasons(&o), vec![Reason::BacklogDump]);
-
-        // After backlog closes, next novel dialogue emits cleanly:
-        let next_line = "「これからどうするんだ？」";
-        let o_next = s.line(t + 4000, next_line);
-        assert_eq!(texts(&o_next.emit), vec![next_line]);
-    }
-
-    #[test]
-    fn a5_narration_followed_by_dialogue_dump() {
-        let line1 = "「お医者さん嫌いみたいなね。でも性格の問題かしら、あたし必要ないって言われると追いかけたくなっちゃうのよ……！」";
-        let line2 = "オレは先生に会いたくて来てるので、会いたくない人の気持ちが分からなかった。";
-        let line3 = "絵理子「まぁ！　可愛いらしいこと言ってくれるじゃねーの、お主は～！」";
-        let dump_from_game = "絵理子「お医者さん嫌いみたいなね。でも性格の問題かしら、あたし必要ないって言われると追いかけたくなっちゃうのよ……！」オレは先生に会いたくて来てるので、会いたくない人の気持ちが分からなかった。絵理子「まぁ！　可愛いらしいこと言ってくれるじゃねーの、お主は～！」";
-
-        let mut s = Sim::new();
-        let t = s.read(0, 2000, &[line1, line2, line3]);
-        let o = s.line(t + 1000, dump_from_game);
-        assert!(o.emit.is_empty(), "Mixed narration/dialogue backlog dump leaked!");
-        assert_eq!(reasons(&o), vec![Reason::BacklogDump]);
-
-        // After backlog closes, next novel dialogue emits cleanly:
-        let next_line = "「次の患者さんどうぞ」";
-        let o_next = s.line(t + 4000, next_line);
-        assert_eq!(texts(&o_next.emit), vec![next_line]);
-    }
-
-    // 10 ─ Fast-Skip Wave (3+ novel lines in rapid succession):
-    //      Line 1 emits at 0ms, intermediate lines suppressed as SkipBurst, final landing line emits after settle window.
-    #[test]
-    fn s10_skip_wave_suppresses_intermediate_lines_and_emits_landing_line() {
+    fn fn6_jittery_flush_delay_skip_wave_never_leaks_mid_wave() {
+        // User's exact config: flush_delay=50ms, settle_window=80ms.
+        // Previously any >80ms jitter broke the wave and leaked intermediate lines!
         let mut s = Sim::with(Config {
-            skip_filter_enabled: true,
-            skip_settle_window: Duration::from_millis(120),
+            flush_delay: Duration::from_millis(50),
+            settle_window: Duration::from_millis(80),
             ..Config::default()
         });
         let t = s.read(0, 2000, &STORY[..5]);
-
-        // Start fast-skip at t + 2000: 6 unread lines spaced 25ms apart
         let base = t + 2000;
-        let o0 = s.line(base, STORY[5]);
-        assert_eq!(texts(&o0.emit), vec![STORY[5]], "First line must emit at 0ms");
-        assert!(o0.suppressed.is_empty());
 
-        let mut suppressed_lines = Vec::new();
-        for (k, &line) in STORY[6..11].iter().enumerate() {
-            let o = s.line(base + (k as u64 + 1) * 25, line);
-            assert!(o.emit.is_empty(), "Intermediate skip line must not emit immediately");
-            assert!(o.held);
-            for (cand, reason) in o.suppressed {
-                assert_eq!(reason, Reason::SkipBurst);
-                suppressed_lines.push(cand.text);
-            }
+        // Line 1 emits at 0ms; Line 2 at +70ms (< burst_entry 110ms) enters SkipWave;
+        // Lines 3..7 arrive with irregular 75..115ms jitter (all < wave_settle 130ms!).
+        let o1 = s.line(base, STORY[5]);
+        assert_eq!(texts(&o1.emit), vec![STORY[5]]);
+
+        let offsets = [70u64, 145, 255, 360, 470];
+        let mut mid_emits = 0;
+        for (k, &off) in offsets.iter().enumerate() {
+            let o = s.line(base + off, STORY[6 + k]);
+            mid_emits += o.emit.len();
+            assert!(o.held, "line {} at +{}ms should stay held in SkipWave", k, off);
         }
+        assert_eq!(mid_emits, 0, "jittery flush_delay skip wave leaked intermediate lines!");
 
-        // STORY[6..10] (4 lines) should have been suppressed as SkipBurst while STORY[10] is held as landing line
-        assert_eq!(
-            suppressed_lines,
-            STORY[6..10].iter().map(|s| s.to_string()).collect::<Vec<_>>()
-        );
-
-        // Once 120ms settle window expires after the last line (base + 5*25 + 130), STORY[10] emits!
-        let o_land = s.tick(base + 5 * 25 + 130);
-        assert_eq!(texts(&o_land.emit), vec![STORY[10]], "Landing line must emit after settle timer");
+        // Once quiet for wave_settle (130ms), ONLY final landing line emits!
+        let o_land = s.tick(base + 470 + 140);
+        assert_eq!(texts(&o_land.emit), vec![STORY[10]]);
     }
 
-    // 11 ─ Quick 2-line double-tap (only 2 lines within settle window) does NOT suppress the 2nd line.
     #[test]
-    fn s11_quick_double_tap_two_lines_does_not_suppress() {
-        let mut s = Sim::with(Config {
-            skip_filter_enabled: true,
-            skip_settle_window: Duration::from_millis(120),
-            ..Config::default()
-        });
-        let o1 = s.line(1000, STORY[0]);
-        assert_eq!(texts(&o1.emit), vec![STORY[0]]);
+    fn fn7_ctrl_held_suppresses_even_line_1_and_keeps_history_clean() {
+        let mut s = Sim::new();
+        let t = s.read(0, 2000, &STORY[..5]);
+        let base = t + 2000;
 
-        let o2 = s.line(1050, STORY[1]);
-        assert!(o2.emit.is_empty() && o2.held && o2.suppressed.is_empty());
+        // Hold Ctrl and skip through STORY[5..12]
+        for (k, &line) in STORY[5..12].iter().enumerate() {
+            let o = s.line_ctrl(base + k as u64 * 60, line);
+            assert!(o.emit.is_empty() && o.held, "Ctrl-held line {k} should not emit");
+        }
+        // Release Ctrl -> after settle, ONLY STORY[11] emits!
+        let o_land = s.tick(base + 6 * 60 + 150);
+        assert_eq!(texts(&o_land.emit), vec![STORY[11]]);
 
-        let o_tick = s.tick(1200);
-        assert_eq!(texts(&o_tick.emit), vec![STORY[1]]);
+        // Clean-history invariant: skipped STORY[6] must NOT be in history!
+        // If user reloads save and reads STORY[6] normally, it emits at 0ms.
+        let o_reread = s.line(base + 5000, STORY[6]);
+        assert_eq!(texts(&o_reread.emit), vec![STORY[6]]);
+        assert!(o_reread.suppressed.is_empty());
+
+        // Ctrl quiet ceiling: if game stops at a choice while Ctrl stays held for 400ms, landing emits!
+        let o_choice = s.line_ctrl(base + 8000, STORY[15]);
+        assert!(o_choice.emit.is_empty() && o_choice.held);
+        let o_ceil = s.tick_ctrl(base + 8400);
+        assert_eq!(texts(&o_ceil.emit), vec![STORY[15]]);
+    }
+
+    #[test]
+    fn fn8_mixed_read_unread_skip_wave_no_boundary_leak() {
+        let mut s = Sim::new();
+        let t = s.read(0, 2000, &STORY[..6]);
+        let base = t + 2000;
+        // Start Ctrl-skip: 2 read lines -> 3 unread lines -> 1 read line -> landing unread line
+        let seq = [STORY[2], STORY[3], STORY[6], STORY[7], STORY[4], STORY[8]];
+        let mut emitted = 0;
+        for (k, &l) in seq.iter().enumerate() {
+            let o = s.line_ctrl(base + k as u64 * 50, l);
+            emitted += o.emit.len();
+        }
+        assert_eq!(emitted, 0);
+        let o_land = s.tick(base + 5 * 50 + 200);
+        assert_eq!(texts(&o_land.emit), vec![STORY[8]]);
+    }
+
+    #[test]
+    fn fn9_persisted_history_keys_block_backlog_after_restart() {
+        let mut s1 = Sim::new();
+        s1.read(0, 2000, &STORY[..6]);
+        let exported = s1.det.export_history_keys(100);
+
+        // Simulate Kiroku restart with persisted history seeded
+        let mut s2 = Sim::new();
+        s2.det.seed_history_keys(exported.iter().map(|k| k.as_str()));
+        let dump = STORY[1..5].join("\n");
+        let o = s2.line(1000, &dump);
+        assert!(o.emit.is_empty());
+        assert_eq!(reasons(&o), vec![Reason::BacklogDump]);
+    }
+
+    // ── False-Positive Prevention Tests (MUST EMIT REAL DIALOGUE) ──
+
+    #[test]
+    fn fp1_common_medium_phrase_repeated_later_in_live_play_is_emitted() {
+        let mut s = Sim::new();
+        let mut script: Vec<&str> = vec!["「おはようございます」", "「わかりました」"];
+        script.extend_from_slice(&STORY[..10]);
+        let t = s.read(0, 2000, &script);
+
+        // 40 seconds later, character legitimately says 「おはようございます」 again
+        let o = s.line(t + 40_000, "「おはようございます」");
+        assert!(o.held && o.suppressed.is_empty());
+        let o_tick = s.tick(t + 40_200);
+        assert_eq!(texts(&o_tick.emit), vec!["「おはようございます」"]);
         assert!(o_tick.suppressed.is_empty());
     }
 
-    // 12 ─ Single-event concatenated multi-turn skip dump suppresses bulk turns and emits only the landing turn.
     #[test]
-    fn s12_concatenated_multiturn_skip_dump_suppresses_bulk_and_emits_tail() {
-        let mut s = Sim::with(Config {
-            skip_filter_enabled: true,
-            skip_settle_window: Duration::from_millis(120),
-            ..Config::default()
-        });
-        let dump = "柊一郎「お嬢様なのに、趣味はおじさんなのか」妙花「おじさんってぇのは心外だが……まぁそうだな」組長「さて、そろそろ本題に入ろうか」";
-        let o = s.line(1000, dump);
-        assert!(o.emit.is_empty() && o.held);
-        assert_eq!(reasons(&o), vec![Reason::SkipDump]);
-        assert_eq!(
-            o.suppressed[0].0.text,
-            "柊一郎「お嬢様なのに、趣味はおじさんなのか」\n妙花「おじさんってぇのは心外だが……まぁそうだな」"
-        );
-
-        // After settle window expires, only the final landing turn is emitted:
-        let o_land = s.tick(1150);
-        assert_eq!(texts(&o_land.emit), vec!["組長「さて、そろそろ本題に入ろうか」"]);
+    fn fp2_incidental_short_past_lines_inside_new_monologue_emit_at_0ms() {
+        let mut s = Sim::new();
+        let t = s.read(0, 2000, &["「そうだね」", "「ありがとう」", "「大丈夫だよ」"]);
+        let mono = "「そうだね、本当にありがとう。君がいてくれればきっと大丈夫だよ、だからもう何も心配しないで前に進もう。」";
+        let o = s.line(t + 3000, mono);
+        assert_eq!(texts(&o.emit), vec![mono]);
+        assert!(o.suppressed.is_empty() && !o.held);
     }
 
-    // 13 ─ Single long monologue (350+ chars, no multi-turn skip dump structure) is never split or suppressed.
     #[test]
-    fn s13_long_monologue_over_300_chars_is_never_split_or_suppressed() {
+    fn fp3_quoted_flashbacks_emit_at_0ms() {
+        let mut s = Sim::new();
+        let t = s.read(0, 2000, &STORY[..8]);
+        let one = format!("{}——あの時の言葉が、今も胸の奥に残っている。", STORY[1]);
+        assert_eq!(texts(&s.line(t + 2000, &one).emit), vec![one.as_str()]);
+
+        let mut s2 = Sim::new();
+        let t2 = s2.read(0, 2000, &["「行くな」", STORY[0], "「待ってる」", STORY[1]]);
+        let lit = "「行くな」「待ってる」——あの言葉が今も胸の奥に残っている。";
+        assert_eq!(texts(&s2.line(t2 + 2000, lit).emit), vec![lit]);
+    }
+
+    #[test]
+    fn fp4_nvl_cumulative_page_append_emits_new_trailing_line() {
+        let mut s = Sim::new();
+        let t = s.read(0, 2000, &STORY[..3]);
+        // NVL game redraws STORY[0..3] plus brand new STORY[3]
+        let nvl_page = format!("{}\n{}\n{}\n{}", STORY[0], STORY[1], STORY[2], STORY[3]);
+        let o = s.line(t + 2000, &nvl_page);
+        assert_eq!(texts(&o.emit), vec![STORY[3]]);
+        assert!(o.suppressed.is_empty());
+    }
+
+    #[test]
+    fn fp5_nvl_or_adv_single_click_multi_paragraph_narration_is_not_split() {
+        let mut s = Sim::new();
+        let nvl_click = "雨が降り出した。\n傘は持っていない。\n駅まではまだ遠い。\n仕方なく軒下に駆け込んだ。\n冷たい風が頬を撫でた。";
+        let o = s.line(2000, nvl_click);
+        assert_eq!(texts(&o.emit), vec![nvl_click]);
+        assert!(o.suppressed.is_empty() && !o.held);
+    }
+
+    #[test]
+    fn fp6_inline_quoted_words_in_single_sentence_are_not_split() {
+        let mut s = Sim::new();
+        let line = "「赤」「青」「黄」の三色が、夕焼けの空に溶け合っていた。";
+        let o = s.line(2000, line);
+        assert_eq!(texts(&o.emit), vec![line]);
+        assert!(o.suppressed.is_empty() && !o.held);
+    }
+
+    #[test]
+    fn fp7_long_monologue_over_300_chars_is_never_split_or_suppressed() {
+        let mut s = Sim::new();
+        let long_line = "「あの日の夕暮れ、駅のホームで君が言った言葉を今でも鮮明に覚えている。風が強く吹いていて、遠くの踏切の警報機が鳴り響く中で、僕たちは何も言えずにただ立ち尽くしていた。季節がいくつも巡って、街の景色がどれだけ変わってしまっても、あの瞬間の温度だけは決して消えることがないのだと、今になってようやく気がついたんだ。これからもずっと、忘れることはないだろう。」";
+        let o = s.line(2000, long_line);
+        assert_eq!(texts(&o.emit), vec![long_line]);
+        assert!(o.suppressed.is_empty() && !o.held);
+    }
+
+    #[test]
+    fn fp8_fast_manual_clicking_at_220ms_never_suppressed_even_with_high_flush_delay() {
         let mut s = Sim::with(Config {
-            skip_filter_enabled: true,
-            skip_settle_window: Duration::from_millis(120),
+            flush_delay: Duration::from_millis(250),
+            settle_window: Duration::from_millis(120),
             ..Config::default()
         });
-        let long_line = "「あの日の夕暮れ、駅のホームで君が言った言葉を今でも鮮明に覚えている。風が強く吹いていて、遠くの踏切の警報機が鳴り響く中で、僕たちは何も言えずにただ立ち尽くしていた。季節がいくつも巡って、街の景色がどれだけ変わってしまっても、あの瞬間の温度だけは決して消えることがないのだと、今になってようやく気がついたんだ。これからもずっと、忘れることはないだろう。」";
-        assert!(long_line.chars().count() > 160);
-        let o = s.line(2000, long_line);
-        assert_eq!(texts(&o.emit), vec![long_line], "Long single-turn dialogue must emit at 0ms untouched");
-        assert!(o.suppressed.is_empty() && !o.held);
+        // Even with flush_delay=250ms, burst_entry is capped at 200ms so 220ms manual clicks all emit at 0ms!
+        s.read(1000, 220, &STORY[..5]);
+    }
+
+    #[test]
+    fn fp9_quick_two_line_double_tap_emits_both() {
+        let mut s = Sim::new();
+        let o1 = s.line(1000, STORY[0]);
+        assert_eq!(texts(&o1.emit), vec![STORY[0]]);
+        let o2 = s.line(1070, STORY[1]);
+        assert!(o2.emit.is_empty() && o2.held && o2.suppressed.is_empty());
+        let o_tick = s.tick(1220);
+        assert_eq!(texts(&o_tick.emit), vec![STORY[1]]);
+    }
+
+    #[test]
+    fn fp10_session_reset_prevents_cross_game_held_leak() {
+        let mut s = Sim::new();
+        let o = s.line_ctrl(1000, STORY[0]);
+        assert!(o.held);
+        s.det.reset_session();
+        assert!(s.tick(2000).emit.is_empty(), "held line from previous game leaked!");
+    }
+
+    #[test]
+    fn fp11_multiturn_skip_dump_uses_raw_speaker_tags_before_cleaning() {
+        let mut s = Sim::new();
+        let raw = "柊一郎「お嬢様なのに、趣味はおじさんなのか」妙花「おじさんってぇのは心外だが……まぁそうだな」組長「さて、そろそろ本題に入ろうか」";
+        // Simulate cleaner stripping the first speaker tag only
+        let cleaned = "「お嬢様なのに、趣味はおじさんなのか」妙花「おじさんってぇのは心外だが……まぁそうだな」組長「さて、そろそろ本題に入ろうか」";
+        let o = s.line_raw(1000, raw, cleaned);
+        assert!(o.emit.is_empty() && o.held);
+        assert_eq!(reasons(&o), vec![Reason::SkipDump]);
+        let o_land = s.tick(1200);
+        assert_eq!(texts(&o_land.emit), vec!["組長「さて、そろそろ本題に入ろうか」"]);
     }
 }

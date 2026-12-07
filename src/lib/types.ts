@@ -83,6 +83,7 @@ export interface AppConfig {
   filter_chinese_segments: boolean;
   normalize_whitespace: boolean;
   hide_garbage_threads: boolean;
+  flood_guard_enabled: boolean;
   backlog_filter_enabled: boolean;
   skip_filter_enabled: boolean;
   skip_settle_ms: number;

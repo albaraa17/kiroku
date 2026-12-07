@@ -63,3 +63,7 @@ pub fn get_window_title_for_pid(target_pid: u32) -> Option<String> {
 }
 
 pub fn write_luna_game_bridge_json(_pid: u32, _exe: &str, _title: &str) {}
+
+pub fn is_skip_key_held_for_pid(_target_pid: u32) -> bool {
+    false
+}

@@ -8,9 +8,10 @@ use crate::pipeline::{
     scorer::{is_high_quality_dialogue_candidate, score_thread_text},
 };
 use crate::process::window_list::{
-    get_icon_cached, list_windowed_processes_fast, query_process_info, write_luna_game_bridge_json,
+    get_icon_cached, is_skip_key_held_for_pid, list_windowed_processes_fast, query_process_info,
+    write_luna_game_bridge_json,
 };
-use crate::store::config::{AppConfig, SavedHookContext, same_game_path};
+use crate::store::config::{AppConfig, FloodHistoryStore, SavedHookContext, same_game_path};
 use crate::websocket::{
     exstatic_server::{ExStaticBroadcastServer, ExStaticSentencePayload},
     knife_ingest::KnifeIngestClient,
@@ -206,6 +207,10 @@ pub struct HostManager {
     session_sentences: std::sync::atomic::AtomicU64,
     manual_or_saved_locked: std::sync::atomic::AtomicBool,
     pub detector: Mutex<BacklogDetector>,
+    history_path: PathBuf,
+    history_store: Mutex<FloodHistoryStore>,
+    active_history_game: Mutex<Option<String>>,
+    emitted_since_history_save: std::sync::atomic::AtomicU64,
     pending_raw: Mutex<VecDeque<(String, String)>>,
 }
 
@@ -278,11 +283,13 @@ impl HostManager {
         };
 
         let detector_cfg = BacklogConfig {
-            backlog_filter_enabled: config.backlog_filter_enabled,
-            skip_filter_enabled: config.skip_filter_enabled,
-            skip_settle_window: Duration::from_millis(config.skip_settle_ms),
+            enabled: config.flood_guard_enabled,
+            settle_window: Duration::from_millis(config.skip_settle_ms),
+            flush_delay: Duration::from_millis(config.flush_delay.max(0) as u64),
             ..BacklogConfig::default()
         };
+        let history_path = config_path.with_file_name("flood_history.json");
+        let history_store = FloodHistoryStore::load(&history_path);
 
         let manager = Arc::new(Self {
             app_handle,
@@ -303,6 +310,10 @@ impl HostManager {
             session_sentences: std::sync::atomic::AtomicU64::new(0),
             manual_or_saved_locked: std::sync::atomic::AtomicBool::new(false),
             detector: Mutex::new(BacklogDetector::new(detector_cfg)),
+            history_path,
+            history_store: Mutex::new(history_store),
+            active_history_game: Mutex::new(None),
+            emitted_since_history_save: std::sync::atomic::AtomicU64::new(0),
             pending_raw: Mutex::new(VecDeque::new()),
         });
 
@@ -450,6 +461,7 @@ impl HostManager {
             drop(cfg);
 
             self.knife_client.update_config(true, &url_to_use);
+            self.load_game_flood_history(&exe_path, 0);
             self.push_log(format!(
                 "Attached to knife.exe (PID {}) — listening via {}",
                 pid, url_to_use
@@ -517,6 +529,8 @@ impl HostManager {
                 cfg.max_history_size,
                 cfg.enable_pc_hooks,
             );
+            drop(cfg);
+            self.load_game_flood_history(&exe_path, fd);
         }
 
         self.push_log(format!(
@@ -568,8 +582,11 @@ impl HostManager {
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
 
-        // Restore global Luna_Settings if no processes remain
+        // Restore global Luna_Settings and persist/reset flood history if no processes remain
         if self.attached.read().is_empty() {
+            self.persist_active_flood_history();
+            self.detector.lock().reset_session();
+            *self.active_history_game.lock() = None;
             if let Some(lib) = &self.lib {
                 let cfg = self.config.read();
                 lib.apply_settings(
@@ -587,13 +604,15 @@ impl HostManager {
     }
 
     pub fn detach_all(&self) {
+        self.persist_active_flood_history();
         let pids: Vec<u32> = self.attached.read().keys().copied().collect();
         for pid in pids {
             self.detach_process(pid);
         }
         self.threads.write().clear();
         *self.selected_thread_key.write() = None;
-        self.detector.lock().set_primary_thread(None);
+        self.detector.lock().reset_session();
+        *self.active_history_game.lock() = None;
         self.sync_game_bridge_file();
         self.emit_state();
     }
@@ -776,6 +795,7 @@ impl HostManager {
                 let _ = inject_bginput_dll(&lunahook_dir, p.pid, p.is_64bit);
             }
         }
+        let mut effective_fd = new_cfg.flush_delay;
         if let Some(lib) = &self.lib {
             // Preserve an attached game's saved per-game overrides unless the user
             // explicitly changed global flush_delay / default_codepage in this update.
@@ -788,7 +808,7 @@ impl HostManager {
             let saved = active_exe
                 .as_deref()
                 .and_then(|exe| Self::find_saved_hook_in_map(&new_cfg.saved_hooks, exe));
-            let effective_fd = if new_cfg.flush_delay != prev_flush_delay {
+            effective_fd = if new_cfg.flush_delay != prev_flush_delay {
                 new_cfg.flush_delay
             } else {
                 saved
@@ -816,10 +836,10 @@ impl HostManager {
             .set_forbidden_port(new_cfg.ws_broadcast_port);
         self.knife_client
             .update_config(new_cfg.knife_ws_enabled, &new_cfg.knife_ws_url);
-        self.detector.lock().set_filter_config(
-            new_cfg.backlog_filter_enabled,
-            new_cfg.skip_filter_enabled,
+        self.detector.lock().set_config(
+            new_cfg.flood_guard_enabled,
             Duration::from_millis(new_cfg.skip_settle_ms),
+            Duration::from_millis(effective_fd.max(0) as u64),
         );
         if new_cfg.start_on_boot != prev_autostart || new_cfg.start_minimized != prev_start_min {
             new_cfg.sync_windows_autostart();
@@ -947,6 +967,8 @@ impl HostManager {
                             }
                         }
                     }
+                    drop(cfg);
+                    self.load_game_flood_history(&proc_info.exe_path, fd);
                 }
                 self.sync_game_bridge_file();
                 self.emit_state();
@@ -965,6 +987,11 @@ impl HostManager {
                 if !sel_exists {
                     *self.selected_thread_key.write() = None;
                     self.detector.lock().set_primary_thread(None);
+                }
+                if self.attached.read().is_empty() {
+                    self.persist_active_flood_history();
+                    self.detector.lock().reset_session();
+                    *self.active_history_game.lock() = None;
                 }
                 self.push_log(format!("Process {} disconnected.", pid));
                 self.sync_game_bridge_file();
@@ -1257,24 +1284,72 @@ impl HostManager {
         Some(cand.text)
     }
 
-    pub fn notify_user_input(&self) {
-        self.detector.lock().on_input(Instant::now());
+    fn load_game_flood_history(&self, exe_path: &str, effective_flush_delay_ms: i32) {
+        let fd = Duration::from_millis(effective_flush_delay_ms.max(0) as u64);
+        let already_loaded = self
+            .active_history_game
+            .lock()
+            .as_deref()
+            .is_some_and(|cur| same_game_path(cur, exe_path));
+        if already_loaded {
+            self.detector.lock().set_flush_delay(fd);
+            return;
+        }
+
+        // Persist any previously active game's history before resetting for the new game.
+        self.persist_active_flood_history();
+
+        let keys = self.history_store.lock().get_keys(exe_path);
+        {
+            let mut det = self.detector.lock();
+            det.reset_session();
+            det.set_flush_delay(fd);
+            if !keys.is_empty() {
+                det.seed_history_keys(keys.iter().map(|s| s.as_str()));
+            }
+        }
+        *self.active_history_game.lock() = Some(exe_path.to_string());
+        self.emitted_since_history_save
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn persist_active_flood_history(&self) {
+        let Some(exe_path) = self.active_history_game.lock().clone() else {
+            return;
+        };
+        let keys = self
+            .detector
+            .lock()
+            .export_history_keys(FloodHistoryStore::MAX_KEYS_PER_GAME);
+        if keys.is_empty() {
+            return;
+        }
+        let mut store = self.history_store.lock();
+        store.upsert_keys(&exe_path, keys);
+        let _ = store.save(&self.history_path);
     }
 
     fn handle_backlog_tick(&self) {
         let cfg = self.config.read().clone();
-        if !cfg.backlog_filter_enabled && !cfg.skip_filter_enabled {
+        if !cfg.flood_guard_enabled {
             return;
         }
+
+        let sel_key = self.selected_thread_key.read().clone();
+        let active_pid = sel_key
+            .as_ref()
+            .and_then(|k| self.threads.read().get(k).map(|t| t.tp.process_id))
+            .unwrap_or(0);
+        let ctrl_held = is_skip_key_held_for_pid(active_pid);
+
         let outcome = {
             let mut det = self.detector.lock();
-            det.on_tick(Instant::now())
+            det.on_tick(Instant::now(), ctrl_held)
         };
         if outcome.emit.is_empty() && outcome.suppressed.is_empty() {
             return;
         }
 
-        let sel_key = self.selected_thread_key.read().clone();
         let Some(ref key) = sel_key else {
             return;
         };
@@ -1287,13 +1362,20 @@ impl HostManager {
             let Some(entry) = threads.get_mut(key) else {
                 return;
             };
+            let is_knife = entry.is_knife;
+            let pid = entry.tp.process_id;
             let proc_path = self
                 .attached
                 .read()
-                .get(&entry.tp.process_id)
+                .get(&pid)
                 .map(|p| p.exe_path.clone())
-                .unwrap_or_default();
-            let pid = entry.tp.process_id;
+                .unwrap_or_else(|| {
+                    if is_knife {
+                        "knife.exe".to_string()
+                    } else {
+                        String::new()
+                    }
+                });
 
             for em in outcome.emit {
                 let (raw, cleaned_em) = match self.take_pending_raw(&em.text) {
@@ -1301,7 +1383,7 @@ impl HostManager {
                     None => {
                         let c = clean_sentence(&em.text, Some(&proc_path), &cfg);
                         (
-                            em.text.clone(),
+                            em.raw.clone(),
                             if c.is_empty() { em.text.clone() } else { c },
                         )
                     }
@@ -1314,7 +1396,7 @@ impl HostManager {
             for (suppressed_cand, reason) in outcome.suppressed {
                 let raw = self
                     .take_pending_raw(&suppressed_cand.text)
-                    .unwrap_or_else(|| suppressed_cand.text.clone());
+                    .unwrap_or_else(|| suppressed_cand.raw.clone());
                 let is_skip = reason.is_skip();
 
                 self.record_sentence(
@@ -1354,7 +1436,7 @@ impl HostManager {
         cleaned: String,
         cfg: &AppConfig,
     ) {
-        if !cfg.backlog_filter_enabled && !cfg.skip_filter_enabled {
+        if !cfg.flood_guard_enabled {
             {
                 let mut threads = self.threads.write();
                 if let Some(entry) = threads.get_mut(key) {
@@ -1367,11 +1449,12 @@ impl HostManager {
         }
 
         let thread_key = thread_key_to_u64(key);
+        let ctrl_held = is_skip_key_held_for_pid(pid);
         self.store_pending_raw(cleaned.clone(), raw_text.clone());
-        let cand = Candidate::new(cleaned, thread_key, Instant::now());
+        let cand = Candidate::with_raw(raw_text, cleaned, thread_key, Instant::now());
         let outcome = {
             let mut det = self.detector.lock();
-            det.on_line(cand)
+            det.on_line(cand, ctrl_held)
         };
 
         let mut to_dispatch: Vec<(u32, String, String)> = Vec::new();
@@ -1380,14 +1463,13 @@ impl HostManager {
         {
             let mut threads = self.threads.write();
             if let Some(entry) = threads.get_mut(key) {
-                // 1. Emit(lines) -> send each line in order to the WebSocket/clipboard and UI as normal.
                 for em in outcome.emit {
                     let (raw, cleaned_em) = match self.take_pending_raw(&em.text) {
                         Some(r) => (r, em.text.clone()),
                         None => {
                             let c = clean_sentence(&em.text, Some(&proc_path), cfg);
                             (
-                                em.text.clone(),
+                                em.raw.clone(),
                                 if c.is_empty() { em.text.clone() } else { c },
                             )
                         }
@@ -1397,11 +1479,10 @@ impl HostManager {
                     changed = true;
                 }
 
-                // 2. Suppress(reason) -> block from WebSocket/clipboard, but still emit a Tauri event to the frontend UI so the line can be displayed dimmed with a [BACKLOG] or [SKIP] badge.
                 for (suppressed_cand, reason) in outcome.suppressed {
                     let raw = self
                         .take_pending_raw(&suppressed_cand.text)
-                        .unwrap_or_else(|| suppressed_cand.text.clone());
+                        .unwrap_or_else(|| suppressed_cand.raw.clone());
                     let is_skip = reason.is_skip();
 
                     self.record_sentence(
@@ -1428,9 +1509,8 @@ impl HostManager {
             self.dispatch_selected_sentence(pid, path, &txt, cfg);
         }
 
-        // 3. Hold -> do nothing yet; let the background on_tick timer (~50ms interval) flush it if the 150ms deadline expires.
         if outcome.held {
-            log::debug!("Backlog candidate held in 150ms PENDING window");
+            log::debug!("Flood guard holding candidate until settle/pending deadline");
         }
 
         if changed {
@@ -1464,6 +1544,15 @@ impl HostManager {
             if let Ok(mut cb) = arboard::Clipboard::new() {
                 let _ = cb.set_text(sentence.to_string());
             }
+        }
+
+        // Lazily checkpoint persisted per-game flood history every 20 emitted sentences.
+        let count = self
+            .emitted_since_history_save
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if count % 20 == 0 {
+            self.persist_active_flood_history();
         }
     }
 

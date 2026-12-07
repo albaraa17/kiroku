@@ -205,8 +205,8 @@
 
           <div class="field-box">
             <label for="skip-settle-input">
-              Fast-Skip Settle & Burst Window (ms)
-              <span class="hint">Quiet time to wait before sending the final landing line after a fast-skip wave (default: 120ms)</span>
+              Flood Protection Settle Timer (ms)
+              <span class="hint">Quiet time to wait before sending the final landing line after a fast-skip wave (auto-adapts to Flush Delay; default: 120ms)</span>
             </label>
             <div class="slider-row">
               <input
@@ -403,37 +403,25 @@
           </div>
           <div class="switch-card">
             <div>
-              <strong>Smart Backlog Flood Protection</strong>
-              <p>Suppresses multi-line buffer dumps and scroll wheel redraws when opening the backlog screen while guaranteeing live reading is never muted</p>
+              <strong>Flood Protection (Backlog &amp; Fast-Skip Guard)</strong>
+              <p>Unified guard that blocks backlog dumps, scroll replays, and rapid Ctrl/skip waves (persists per-game history across restarts) while keeping live reading at 0ms</p>
             </div>
             <label class="switch">
               <input
                 type="checkbox"
-                checked={appStore.config.backlog_filter_enabled}
-                onchange={() =>
-                  updateConfigField(
-                    'backlog_filter_enabled',
-                    !appStore.config!.backlog_filter_enabled,
-                  )}
-              />
-              <span class="slider"></span>
-            </label>
-          </div>
-
-          <div class="switch-card">
-            <div>
-              <strong>Fast-Skip Dump Protection (Landing Line Mode)</strong>
-              <p>Suppresses rapid 3+ line skip waves and concatenated multi-turn skip dumps as `[SKIP]`, sending only the final landing line once the settle timer expires</p>
-            </div>
-            <label class="switch">
-              <input
-                type="checkbox"
-                checked={appStore.config.skip_filter_enabled}
-                onchange={() =>
-                  updateConfigField(
-                    'skip_filter_enabled',
-                    !appStore.config!.skip_filter_enabled,
-                  )}
+                checked={appStore.config.flood_guard_enabled}
+                onchange={() => {
+                  const next = !appStore.config!.flood_guard_enabled;
+                  appStore.saveConfig(
+                    {
+                      ...appStore.config!,
+                      flood_guard_enabled: next,
+                      backlog_filter_enabled: next,
+                      skip_filter_enabled: next,
+                    },
+                    true,
+                  );
+                }}
               />
               <span class="slider"></span>
             </label>

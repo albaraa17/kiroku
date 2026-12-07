@@ -62,19 +62,14 @@
     });
   }
 
-  async function toggleBacklogGuard() {
+  async function toggleFloodGuard() {
     if (!appStore.config) return;
+    const next = !appStore.config.flood_guard_enabled;
     await appStore.saveConfig({
       ...appStore.config,
-      backlog_filter_enabled: !appStore.config.backlog_filter_enabled,
-    });
-  }
-
-  async function toggleSkipGuard() {
-    if (!appStore.config) return;
-    await appStore.saveConfig({
-      ...appStore.config,
-      skip_filter_enabled: !appStore.config.skip_filter_enabled,
+      flood_guard_enabled: next,
+      backlog_filter_enabled: next,
+      skip_filter_enabled: next,
     });
   }
 
@@ -200,22 +195,12 @@
 
         <button
           class="toggle-pill"
-          class:active={appStore.config.backlog_filter_enabled}
-          onclick={toggleBacklogGuard}
-          title="Smart Backlog Protection (suppresses scroll wheel and backlog screen floods)"
+          class:active={appStore.config.flood_guard_enabled}
+          onclick={toggleFloodGuard}
+          title="Unified Flood Protection (blocks backlog dumps, scroll replays, and fast-skip bursts while sending only the final landing line after {appStore.config.skip_settle_ms}ms)"
         >
           <i class="fa-solid fa-shield-halved"></i>
-          Backlog Guard {appStore.config.backlog_filter_enabled ? 'ON' : 'OFF'}
-        </button>
-
-        <button
-          class="toggle-pill"
-          class:active={appStore.config.skip_filter_enabled}
-          onclick={toggleSkipGuard}
-          title="Fast-Skip Flood Protection (suppresses rapid skip bursts & multi-turn dumps, sending only the landing line after {appStore.config.skip_settle_ms}ms)"
-        >
-          <i class="fa-solid fa-forward-fast"></i>
-          Skip Guard {appStore.config.skip_filter_enabled ? 'ON' : 'OFF'}
+          Flood Guard {appStore.config.flood_guard_enabled ? 'ON' : 'OFF'}
         </button>
 
         <button
