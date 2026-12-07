@@ -3,8 +3,10 @@
 //! Runs directly inside Kiroku's native Rust backend so it uses 0% CPU and continues working
 //! even in Zero-RAM Tray Mode when WebView2 is destroyed.
 
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyAction {
@@ -12,9 +14,26 @@ pub enum HotkeyAction {
     ToggleMode,
 }
 
-/// Maps a config hotkey identifier to its Win32 virtual key code.
+/// Maps a config hotkey identifier (friendly name or `"Label (0xXX)"` / `"VK:0xXX"`)
+/// to its Win32 virtual key code.
 pub fn hotkey_name_to_vk(name: &str) -> Option<u32> {
-    match name.trim().to_ascii_lowercase().as_str() {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Check explicit hex suffix `0xXX` (supports `"Label (0x5D)"` and `"VK:0x5D"`)
+    if let Some(hex_pos) = trimmed.rfind("0x").or_else(|| trimmed.rfind("0X")) {
+        let hex_part: String = trimmed[hex_pos + 2..]
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .collect();
+        if let Ok(vk) = u32::from_str_radix(&hex_part, 16) {
+            if (0x08..=0xFE).contains(&vk) {
+                return Some(vk);
+            }
+        }
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
         "appskey" | "apps" | "menu" => Some(0x5D), // VK_APPS
         "backslash" | "\\" => Some(0xDC),          // VK_OEM_5
         "insert" | "ins" => Some(0x2D),            // VK_INSERT
@@ -25,9 +44,59 @@ pub fn hotkey_name_to_vk(name: &str) -> Option<u32> {
     }
 }
 
+/// Formats a captured Win32 virtual key into a readable, lossless binding string.
+pub fn format_vk_binding(vk: u32, os_name: Option<&str>) -> String {
+    match vk {
+        0x5D => return "AppsKey".to_string(),
+        0xDC => return "Backslash".to_string(),
+        0x2D => return "Insert".to_string(),
+        0x13 => return "Pause".to_string(),
+        0x70..=0x87 => return format!("F{} (0x{:02X})", vk - 0x70 + 1, vk),
+        0x60..=0x69 => return format!("Numpad {} (0x{:02X})", vk - 0x60, vk),
+        0xA2 => return "Left Ctrl (0xA2)".to_string(),
+        0xA3 => return "Right Ctrl (0xA3)".to_string(),
+        0xA0 => return "Left Shift (0xA0)".to_string(),
+        0xA1 => return "Right Shift (0xA1)".to_string(),
+        0xA4 => return "Left Alt (0xA4)".to_string(),
+        0xA5 => return "Right Alt (0xA5)".to_string(),
+        0x14 => return "CapsLock (0x14)".to_string(),
+        0x91 => return "ScrollLock (0x91)".to_string(),
+        0x2C => return "PrintScreen (0x2C)".to_string(),
+        0x1D => return "Muhenkan (0x1D)".to_string(),
+        0x1C => return "Henkan (0x1C)".to_string(),
+        _ => {}
+    }
+    if let Some(label) = os_name {
+        let clean = label.trim();
+        if !clean.is_empty() {
+            return format!("{} (0x{:02X})", clean, vk);
+        }
+    }
+    format!("VK:0x{:02X}", vk)
+}
+
 static HOTKEY_ENABLED: AtomicBool = AtomicBool::new(true);
 static HOTKEY_VK: AtomicU32 = AtomicU32::new(0x5D); // VK_APPS
 static HAS_ATTACHED_GAME: AtomicBool = AtomicBool::new(false);
+static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CAPTURE_TX: Lazy<Mutex<Option<oneshot::Sender<Option<String>>>>> =
+    Lazy::new(|| Mutex::new(None));
+
+pub fn begin_hotkey_capture() -> oneshot::Receiver<Option<String>> {
+    let (tx, rx) = oneshot::channel();
+    if let Some(prev) = CAPTURE_TX.lock().replace(tx) {
+        let _ = prev.send(None);
+    }
+    CAPTURE_ACTIVE.store(true, Ordering::SeqCst);
+    rx
+}
+
+pub fn cancel_hotkey_capture() {
+    CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+    if let Some(prev) = CAPTURE_TX.lock().take() {
+        let _ = prev.send(None);
+    }
+}
 
 pub fn update_hotkey_state(enabled: bool, hotkey_name: &str) {
     HOTKEY_ENABLED.store(enabled, Ordering::Relaxed);
@@ -50,8 +119,8 @@ mod win_impl {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-        VK_LWIN, VK_RETURN, VK_RWIN,
+        GetAsyncKeyState, GetKeyNameTextW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_KEYUP, SendInput, VK_ESCAPE, VK_LWIN, VK_RETURN, VK_RWIN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, EnumWindows, GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetMessageW,
@@ -131,6 +200,40 @@ mod win_impl {
                         SWALLOWED_VK.store(0, Ordering::Relaxed);
                         return 1;
                     }
+                }
+
+                // One-shot native key capture mode (triggered from Settings "Press any key")
+                if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+                    && CAPTURE_ACTIVE.load(Ordering::SeqCst)
+                {
+                    // Ignore bare Win key so user doesn't accidentally bind the Start key
+                    if vk == VK_LWIN as u32 || vk == VK_RWIN as u32 {
+                        return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
+                    }
+                    CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+                    SWALLOWED_VK.store(vk, Ordering::Relaxed);
+                    let result = if vk == VK_ESCAPE as u32 {
+                        None
+                    } else {
+                        let extended_bit = if (info.flags & 0x01) != 0 { 1 << 24 } else { 0 };
+                        let lparam_name = ((info.scanCode as i32) << 16) | extended_bit;
+                        let mut name_buf = [0u16; 64];
+                        let len = GetKeyNameTextW(
+                            lparam_name,
+                            name_buf.as_mut_ptr(),
+                            name_buf.len() as i32,
+                        );
+                        let os_label = if len > 0 {
+                            Some(String::from_utf16_lossy(&name_buf[..len as usize]))
+                        } else {
+                            None
+                        };
+                        Some(format_vk_binding(vk, os_label.as_deref()))
+                    };
+                    if let Some(tx) = CAPTURE_TX.lock().take() {
+                        let _ = tx.send(result);
+                    }
+                    return 1;
                 }
 
                 if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
@@ -399,6 +502,11 @@ mod tests {
         assert_eq!(hotkey_name_to_vk("Insert"), Some(0x2D));
         assert_eq!(hotkey_name_to_vk("Pause"), Some(0x13));
         assert_eq!(hotkey_name_to_vk("F13"), Some(0x7C));
+        assert_eq!(hotkey_name_to_vk("Right Ctrl (0xA3)"), Some(0xA3));
+        assert_eq!(hotkey_name_to_vk("VK:0xDD"), Some(0xDD));
         assert_eq!(hotkey_name_to_vk("Disabled"), None);
+        assert_eq!(format_vk_binding(0x5D, None), "AppsKey");
+        assert_eq!(format_vk_binding(0x7D, None), "F14 (0x7D)");
+        assert_eq!(format_vk_binding(0xDD, Some("]")), "] (0xDD)");
     }
 }

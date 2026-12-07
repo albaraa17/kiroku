@@ -144,6 +144,29 @@ fn toggle_game_input_mode(mgr: State<'_, Arc<HostManager>>) -> String {
 }
 
 #[tauri::command]
+async fn capture_advance_hotkey(
+    mgr: State<'_, Arc<HostManager>>,
+) -> Result<Option<AppConfig>, String> {
+    let rx = crate::input::advance_hotkey::begin_hotkey_capture();
+    let captured = match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
+        Ok(Ok(Some(key_name))) => key_name,
+        _ => {
+            crate::input::advance_hotkey::cancel_hotkey_capture();
+            return Ok(None);
+        }
+    };
+    let mut cfg = mgr.config.read().clone();
+    cfg.advance_hotkey = captured;
+    mgr.update_config(cfg).map_err(|e| e.to_string())?;
+    Ok(Some(mgr.config.read().clone()))
+}
+
+#[tauri::command]
+fn cancel_capture_advance_hotkey() {
+    crate::input::advance_hotkey::cancel_hotkey_capture();
+}
+
+#[tauri::command]
 fn copy_to_clipboard(text: String) -> Result<(), String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     cb.set_text(text).map_err(|e| e.to_string())
@@ -322,6 +345,8 @@ pub fn run() {
             import_legacy_config_file,
             release_last_suppressed,
             toggle_game_input_mode,
+            capture_advance_hotkey,
+            cancel_capture_advance_hotkey,
             minimize_to_tray_zero_ram,
         ])
         .build(tauri::generate_context!())

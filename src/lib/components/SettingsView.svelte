@@ -7,6 +7,27 @@
 
   let testSentence = $state('「これはテスト文です。exSTATicへ送信します。」');
   let fileInputEl = $state<HTMLInputElement | null>(null);
+  let capturingHotkey = $state(false);
+
+  async function startHotkeyCapture() {
+    if (capturingHotkey) {
+      capturingHotkey = false;
+      await invoke('cancel_capture_advance_hotkey').catch(() => {});
+      return;
+    }
+    capturingHotkey = true;
+    try {
+      const updated = await invoke<AppConfig | null>('capture_advance_hotkey');
+      if (updated) {
+        appStore.config = updated;
+        toast.success(`Advance hotkey bound to ${updated.advance_hotkey}`);
+      }
+    } catch (err) {
+      toast.error(`Hotkey capture failed: ${err}`);
+    } finally {
+      capturingHotkey = false;
+    }
+  }
 
   async function updateConfigField<K extends keyof AppConfig>(
     key: K,
@@ -232,36 +253,41 @@
             </div>
           </div>
           <div class="field-box">
-            <label for="advance-hotkey-select">
-              Built-In Advance Hotkey (Replaces AHK)
-              <span class="hint">Advances attached game (passes through normally when no game is attached). Press <code>Win + Key</code> to toggle Background / Focus mode per game.</span>
+            <label for="advance-hotkey-btn">
+              Background Text Advance (Replaces AHK)
+              <span class="hint">Silently advances attached VNs at 0ms (handles Win32, GetKeyboardState, DirectInput8 &amp; RawInput). Press <code>Win + Key</code> to toggle Focus Mode per game. Passes through when no game is attached.</span>
             </label>
             <div class="slider-row">
-              <select
-                id="advance-hotkey-select"
-                value={appStore.config.advance_hotkey}
-                onchange={(e) =>
-                  updateConfigField(
-                    'advance_hotkey',
-                    (e.currentTarget as HTMLSelectElement).value,
-                  )}
+              <button
+                id="advance-hotkey-btn"
+                type="button"
+                class="hotkey-capture-btn"
+                class:capturing={capturingHotkey}
+                onclick={startHotkeyCapture}
+                title="Click and press any key on your keyboard to bind (Esc to cancel)"
               >
-                <option value="AppsKey">AppsKey (Menu Key)</option>
-                <option value="Backslash">\ (Backslash)</option>
-                <option value="Insert">Insert</option>
-                <option value="Pause">Pause / Break</option>
-                <option value="F13">F13</option>
-                <option value="Numpad0">Numpad 0</option>
-              </select>
+                <i class="fa-solid fa-keyboard"></i>
+                {#if capturingHotkey}
+                  Press any key… (Esc to cancel)
+                {:else}
+                  {appStore.config.advance_hotkey}
+                {/if}
+              </button>
               <label class="switch">
                 <input
                   type="checkbox"
                   checked={appStore.config.advance_hotkey_enabled}
-                  onchange={() =>
-                    updateConfigField(
-                      'advance_hotkey_enabled',
-                      !appStore.config!.advance_hotkey_enabled,
-                    )}
+                  onchange={() => {
+                    const next = !appStore.config!.advance_hotkey_enabled;
+                    appStore.saveConfig(
+                      {
+                        ...appStore.config!,
+                        advance_hotkey_enabled: next,
+                        background_input_bypass: next,
+                      },
+                      true,
+                    );
+                  }}
                 />
                 <span class="slider"></span>
               </label>
@@ -356,25 +382,6 @@
                   updateConfigField(
                     'auto_select_best_hook',
                     !appStore.config!.auto_select_best_hook,
-                  )}
-              />
-              <span class="slider"></span>
-            </label>
-          </div>
-
-          <div class="switch-card">
-            <div>
-              <strong>Background Input Bypass (Universal 0ms Click)</strong>
-              <p>Allows attached VNs (Win32, GetKeyboardState, WindowFromPoint, DirectInput8 &amp; RawInput) to accept 0ms background clicks while blocking accidental Chrome/Anki keyboard &amp; mouse leaks</p>
-            </div>
-            <label class="switch">
-              <input
-                type="checkbox"
-                checked={appStore.config.background_input_bypass}
-                onchange={() =>
-                  updateConfigField(
-                    'background_input_bypass',
-                    !appStore.config!.background_input_bypass,
                   )}
               />
               <span class="slider"></span>
@@ -742,6 +749,33 @@
     }
     & .num-input {
       width: 90px !important;
+    }
+    & .hotkey-capture-btn {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      padding: 0.48rem 0.85rem;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: var(--accent);
+      color: var(--main-text);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+
+      &:hover {
+        border-color: var(--primary);
+      }
+
+      &.capturing {
+        border-color: var(--primary);
+        color: var(--primary);
+        background: color-mix(in srgb, var(--primary) 14%, transparent);
+        box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 25%, transparent);
+      }
     }
   }
 
