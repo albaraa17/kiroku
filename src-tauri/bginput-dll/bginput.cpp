@@ -64,7 +64,7 @@ static HWND WINAPI Hook_GetFocus(void) {
 }
 
 static SHORT WINAPI Hook_GetAsyncKeyState(int vKey) {
-    if (IsGameTrulyForeground()) {
+    if (IsGameTrulyForeground() || !g_gameHwnd || !IsWindow(g_gameHwnd)) {
         return Real_GetAsyncKeyState(vKey);
     }
     // Game is in background: only report VK_LBUTTON / VK_RETURN during a synthetic ControlClick pulse!
@@ -76,7 +76,7 @@ static SHORT WINAPI Hook_GetAsyncKeyState(int vKey) {
 }
 
 static SHORT WINAPI Hook_GetKeyState(int vKey) {
-    if (IsGameTrulyForeground()) {
+    if (IsGameTrulyForeground() || !g_gameHwnd || !IsWindow(g_gameHwnd)) {
         return Real_GetKeyState(vKey);
     }
     if (IsSyntheticPulseActive() && (vKey == VK_LBUTTON || vKey == VK_RETURN)) {
@@ -137,17 +137,24 @@ static LRESULT CALLBACK SubclassWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         g_syntheticClientPt.y = y;
                     }
                     // Also send WM_MOUSEMOVE at the target coordinate first so engines that track hover position register it
-                    CallWindowProcW(g_origWndProc, hwnd, WM_MOUSEMOVE, 0, lParam);
+                    if (g_origWndProc) {
+                        CallWindowProcW(g_origWndProc, hwnd, WM_MOUSEMOVE, 0, lParam);
+                    }
                 }
                 InterlockedIncrement(&g_inSyntheticClick);
-                g_syntheticUntilTick = GetTickCount64() + 35;
-                LRESULT res = CallWindowProcW(g_origWndProc, hwnd, msg, wParam, lParam);
+                // 75ms covers engines that throttle to 20 FPS (50ms/frame) while in the background
+                g_syntheticUntilTick = GetTickCount64() + 75;
+                LRESULT res = g_origWndProc
+                    ? CallWindowProcW(g_origWndProc, hwnd, msg, wParam, lParam)
+                    : DefWindowProcW(hwnd, msg, wParam, lParam);
                 InterlockedDecrement(&g_inSyntheticClick);
                 return res;
             }
             break;
     }
-    return CallWindowProcW(g_origWndProc, hwnd, msg, wParam, lParam);
+    return g_origWndProc
+        ? CallWindowProcW(g_origWndProc, hwnd, msg, wParam, lParam)
+        : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 static void PatchModuleIAT(HMODULE hMod) {
@@ -227,6 +234,11 @@ static void PatchAllModulesIAT() {
     CloseHandle(snap);
 }
 
+struct BestWindowSearch {
+    HWND bestHwnd;
+    LONGLONG bestArea;
+};
+
 static BOOL CALLBACK FindGameWindowProc(HWND hwnd, LPARAM lParam) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
@@ -236,28 +248,70 @@ static BOOL CALLBACK FindGameWindowProc(HWND hwnd, LPARAM lParam) {
     if (exStyle & WS_EX_TOOLWINDOW) return TRUE;
     if (GetWindowTextLengthW(hwnd) <= 0) return TRUE;
 
-    g_gameHwnd = hwnd;
-    return FALSE;
+    RECT cr = { 0, 0, 0, 0 };
+    GetClientRect(hwnd, &cr);
+    LONGLONG area = (LONGLONG)(cr.right - cr.left) * (LONGLONG)(cr.bottom - cr.top);
+
+    BestWindowSearch* search = (BestWindowSearch*)lParam;
+    if (!search->bestHwnd || area > search->bestArea) {
+        search->bestHwnd = hwnd;
+        search->bestArea = area;
+    }
+    return TRUE;
+}
+
+static void AttachToGameWindow(HWND newHwnd) {
+    if (!newHwnd || !IsWindow(newHwnd)) return;
+
+    // Restore previous WndProc if we are switching from a still-live dialog/window
+    if (g_gameHwnd && g_gameHwnd != newHwnd && IsWindow(g_gameHwnd) && g_origWndProc) {
+        SetWindowLongPtrW(g_gameHwnd, GWLP_WNDPROC, (LONG_PTR)g_origWndProc);
+    }
+
+    g_origWndProc = NULL;
+    g_gameHwnd = newHwnd;
+
+    WNDPROC curProc = (WNDPROC)GetWindowLongPtrW(newHwnd, GWLP_WNDPROC);
+    if (curProc && curProc != SubclassWndProc) {
+        g_origWndProc = (WNDPROC)SetWindowLongPtrW(newHwnd, GWLP_WNDPROC, (LONG_PTR)SubclassWndProc);
+    }
+
+    // Re-patch IATs in case the engine loaded additional modules after its startup dialog
+    PatchAllModulesIAT();
+
+    // Immediately tell the game window it is active & focused so background ControlClick works right away
+    PostMessageW(newHwnd, WM_ACTIVATEAPP, TRUE, 0);
+    PostMessageW(newHwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+    PostMessageW(newHwnd, WM_SETFOCUS, 0, 0);
 }
 
 static DWORD WINAPI InitBgInputThread(LPVOID lpParam) {
-    // Wait up to 10 seconds for the game's main visible window to exist
-    for (int attempt = 0; attempt < 40; ++attempt) {
-        EnumWindows(FindGameWindowProc, 0);
-        if (g_gameHwnd && IsWindow(g_gameHwnd)) {
-            break;
-        }
-        Sleep(250);
-    }
-
     PatchAllModulesIAT();
 
-    if (g_gameHwnd && IsWindow(g_gameHwnd) && !g_origWndProc) {
-        g_origWndProc = (WNDPROC)SetWindowLongPtrW(g_gameHwnd, GWLP_WNDPROC, (LONG_PTR)SubclassWndProc);
-        // Immediately tell the game window it is active & focused so background ControlClick works right away
-        PostMessageW(g_gameHwnd, WM_ACTIVATEAPP, TRUE, 0);
-        PostMessageW(g_gameHwnd, WM_ACTIVATE, WA_ACTIVE, 0);
-        PostMessageW(g_gameHwnd, WM_SETFOCUS, 0, 0);
+    // Continuously monitor so if a startup dialog (e.g. QLIE's 起動設定) closes or
+    // the engine recreates its main window, we automatically re-acquire and subclass it.
+    for (;;) {
+        BestWindowSearch search = { NULL, -1 };
+        EnumWindows(FindGameWindowProc, (LPARAM)&search);
+
+        BOOL currentDead = (!g_gameHwnd || !IsWindow(g_gameHwnd) || !IsWindowVisible(g_gameHwnd));
+        if (search.bestHwnd) {
+            if (currentDead) {
+                AttachToGameWindow(search.bestHwnd);
+            } else if (search.bestHwnd != g_gameHwnd) {
+                RECT curRect = { 0, 0, 0, 0 };
+                GetClientRect(g_gameHwnd, &curRect);
+                LONGLONG curArea = (LONGLONG)(curRect.right - curRect.left) * (LONGLONG)(curRect.bottom - curRect.top);
+                if (search.bestArea > curArea) {
+                    AttachToGameWindow(search.bestHwnd);
+                }
+            }
+        } else if (currentDead) {
+            g_gameHwnd = NULL;
+            g_origWndProc = NULL;
+        }
+
+        Sleep(g_gameHwnd ? 500 : 200);
     }
     return 0;
 }
