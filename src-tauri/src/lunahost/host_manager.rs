@@ -760,12 +760,14 @@ impl HostManager {
 
     pub fn update_config(&self, mut new_cfg: AppConfig) -> Result<()> {
         new_cfg.sanitize();
-        let (was_bg_bypass, prev_flush_delay, prev_codepage) = {
+        let (was_bg_bypass, prev_flush_delay, prev_codepage, prev_autostart, prev_start_min) = {
             let old = self.config.read();
             (
                 old.background_input_bypass,
                 old.flush_delay,
                 old.default_codepage,
+                old.start_on_boot,
+                old.start_minimized,
             )
         };
         if new_cfg.background_input_bypass && !was_bg_bypass {
@@ -819,7 +821,9 @@ impl HostManager {
             new_cfg.skip_filter_enabled,
             Duration::from_millis(new_cfg.skip_settle_ms),
         );
-        new_cfg.sync_windows_autostart();
+        if new_cfg.start_on_boot != prev_autostart || new_cfg.start_minimized != prev_start_min {
+            new_cfg.sync_windows_autostart();
+        }
         new_cfg.save(&self.config_path)?;
         *self.config.write() = new_cfg;
         self.emit_state();

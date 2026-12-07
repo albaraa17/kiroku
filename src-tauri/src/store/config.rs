@@ -556,7 +556,7 @@ impl AppConfig {
             if self.start_on_boot {
                 if let Ok(exe) = std::env::current_exe() {
                     let exe_str = exe.to_string_lossy();
-                    let cmd_val = if self.start_minimized || self.minimize_to_tray {
+                    let cmd_val = if self.start_minimized {
                         format!("\"{}\" --minimized", exe_str)
                     } else {
                         format!("\"{}\"", exe_str)
