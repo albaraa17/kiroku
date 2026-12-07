@@ -17,6 +17,25 @@
     await appStore.saveConfig({ ...appStore.config, [key]: value }, notify);
   }
 
+  async function updateNumericField(
+    key:
+      | 'flush_delay'
+      | 'default_codepage'
+      | 'max_buffer_size'
+      | 'max_history_size'
+      | 'skip_settle_ms'
+      | 'ws_broadcast_port',
+    el: HTMLInputElement | HTMLSelectElement,
+  ) {
+    if (!appStore.config) return;
+    const parsed = parseInt(el.value, 10);
+    if (Number.isNaN(parsed)) {
+      el.value = String(appStore.config[key]);
+      return;
+    }
+    await updateConfigField(key, parsed);
+  }
+
   async function selectTheme(themeId: string) {
     if (!appStore.config) return;
     await appStore.saveConfig({
@@ -106,10 +125,7 @@
                 step="10"
                 value={appStore.config.flush_delay}
                 onchange={(e) =>
-                  updateConfigField(
-                    'flush_delay',
-                    parseInt((e.currentTarget as HTMLInputElement).value, 10),
-                  )}
+                  updateNumericField('flush_delay', e.currentTarget)}
               />
               <input
                 id="flush-delay-input"
@@ -119,10 +135,7 @@
                 step="10"
                 value={appStore.config.flush_delay}
                 onchange={(e) =>
-                  updateConfigField(
-                    'flush_delay',
-                    parseInt((e.currentTarget as HTMLInputElement).value, 10),
-                  )}
+                  updateNumericField('flush_delay', e.currentTarget)}
                 class="num-input"
               />
             </div>
@@ -138,10 +151,7 @@
                 id="codepage-select"
                 value={appStore.config.default_codepage}
                 onchange={(e) =>
-                  updateConfigField(
-                    'default_codepage',
-                    parseInt((e.currentTarget as HTMLSelectElement).value, 10),
-                  )}
+                  updateNumericField('default_codepage', e.currentTarget)}
               >
                 {#each CODEPAGE_OPTIONS as opt (opt.value)}
                   <option value={opt.value}>{opt.label}</option>
@@ -153,10 +163,7 @@
                 max="65001"
                 value={appStore.config.default_codepage}
                 onchange={(e) =>
-                  updateConfigField(
-                    'default_codepage',
-                    parseInt((e.currentTarget as HTMLInputElement).value, 10),
-                  )}
+                  updateNumericField('default_codepage', e.currentTarget)}
                 class="num-input"
               />
             </div>
@@ -175,10 +182,7 @@
               step="100"
               value={appStore.config.max_buffer_size}
               onchange={(e) =>
-                updateConfigField(
-                  'max_buffer_size',
-                  parseInt((e.currentTarget as HTMLInputElement).value, 10),
-                )}
+                updateNumericField('max_buffer_size', e.currentTarget)}
             />
           </div>
 
@@ -195,10 +199,7 @@
               step="100000"
               value={appStore.config.max_history_size}
               onchange={(e) =>
-                updateConfigField(
-                  'max_history_size',
-                  parseInt((e.currentTarget as HTMLInputElement).value, 10),
-                )}
+                updateNumericField('max_history_size', e.currentTarget)}
             />
           </div>
 
@@ -215,10 +216,7 @@
                 step="10"
                 value={appStore.config.skip_settle_ms}
                 onchange={(e) =>
-                  updateConfigField(
-                    'skip_settle_ms',
-                    parseInt((e.currentTarget as HTMLInputElement).value, 10),
-                  )}
+                  updateNumericField('skip_settle_ms', e.currentTarget)}
               />
               <input
                 id="skip-settle-input"
@@ -228,10 +226,7 @@
                 step="10"
                 value={appStore.config.skip_settle_ms}
                 onchange={(e) =>
-                  updateConfigField(
-                    'skip_settle_ms',
-                    parseInt((e.currentTarget as HTMLInputElement).value, 10),
-                  )}
+                  updateNumericField('skip_settle_ms', e.currentTarget)}
                 class="num-input"
               />
             </div>
@@ -464,10 +459,7 @@
                 max="65535"
                 value={appStore.config.ws_broadcast_port}
                 onchange={(e) =>
-                  updateConfigField(
-                    'ws_broadcast_port',
-                    parseInt((e.currentTarget as HTMLInputElement).value, 10),
-                  )}
+                  updateNumericField('ws_broadcast_port', e.currentTarget)}
               />
               <label class="switch">
                 <input
