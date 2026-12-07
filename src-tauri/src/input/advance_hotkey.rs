@@ -62,9 +62,50 @@ mod win_impl {
     };
 
     const MK_LBUTTON: usize = 0x0001;
+    const LLKHF_INJECTED: u32 = 0x10;
+    /// Unassigned VK used to mask Windows Start Menu activation when swallowing `Win + Key`
+    /// (same mechanism as AutoHotkey's `A_MenuMaskKey`).
+    const VK_MENU_MASK: u16 = 0xE8;
+
     static ACTION_TX: Lazy<RwLock<Option<mpsc::UnboundedSender<HotkeyAction>>>> =
         Lazy::new(|| RwLock::new(None));
     static SWALLOWED_VK: AtomicU32 = AtomicU32::new(0);
+
+    unsafe fn send_menu_mask_key() {
+        unsafe {
+            let inputs = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_MENU_MASK,
+                            wScan: 0,
+                            dwFlags: 0,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_MENU_MASK,
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+            ];
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    }
 
     unsafe extern "system" fn ll_keyboard_proc(
         n_code: i32,
@@ -74,6 +115,11 @@ mod win_impl {
         unsafe {
             if n_code >= 0 {
                 let info = &*(l_param as *const KBDLLHOOKSTRUCT);
+                // Never re-process synthetic SendInput events (e.g. menu mask key or Focus Mode Enter)
+                if (info.flags & LLKHF_INJECTED) != 0 {
+                    return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
+                }
+
                 let vk = info.vkCode;
                 let msg = w_param as u32;
 
@@ -96,6 +142,9 @@ mod win_impl {
                         let win_held = ((GetAsyncKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0)
                             || ((GetAsyncKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0);
                         let action = if win_held {
+                            // Inject unassigned mask key while Win is held so releasing Win
+                            // does not trigger the Windows Start Menu.
+                            send_menu_mask_key();
                             HotkeyAction::ToggleMode
                         } else {
                             HotkeyAction::Advance
