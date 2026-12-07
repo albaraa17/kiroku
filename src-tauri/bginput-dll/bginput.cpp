@@ -222,6 +222,9 @@ static UINT WINAPI Hook_GetRawInputData(
 // ───────────────────────────── DirectInput8 COM vtable hook ─────────────────────────────
 
 // Minimal GUIDs & COM signatures so we have zero dependency on the legacy DirectX SDK.
+static const GUID KIROKU_IID_IDirectInput8A = {
+    0xBF798030, 0x483A, 0x4DA2, { 0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00 }
+};
 static const GUID KIROKU_IID_IDirectInput8W = {
     0xBF798031, 0x483A, 0x4DA2, { 0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00 }
 };
@@ -229,30 +232,117 @@ static const GUID KIROKU_GUID_SysMouse = {
     0x6F1D2B60, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 }
 };
 
+struct KirokuDiDevCaps {
+    DWORD dwSize;
+    DWORD dwFlags;
+    DWORD dwDevType;
+    DWORD dwAxes;
+    DWORD dwButtons;
+    DWORD dwPOVs;
+    DWORD dwFFSamplePeriod;
+    DWORD dwFFMinTimeResolution;
+    DWORD dwFirmwareRevision;
+    DWORD dwHardwareRevision;
+    DWORD dwFFDriverVersion;
+};
+
 typedef HRESULT(WINAPI* PFN_DirectInput8Create)(HINSTANCE, DWORD, REFIID, LPVOID*, void*);
 typedef ULONG(WINAPI* PFN_COM_Release)(void*);
 typedef HRESULT(WINAPI* PFN_DI8_CreateDevice)(void*, REFGUID, void**, void*);
+typedef HRESULT(WINAPI* PFN_DIDev_GetCapabilities)(void*, KirokuDiDevCaps*);
 typedef HRESULT(WINAPI* PFN_DIDev_Acquire)(void*);
 typedef HRESULT(WINAPI* PFN_DIDev_GetDeviceState)(void*, DWORD, LPVOID);
 typedef HRESULT(WINAPI* PFN_DIDev_GetDeviceData)(void*, DWORD, LPVOID, LPDWORD, DWORD);
 
-static PFN_DIDev_Acquire        Real_DI_Acquire        = NULL;
-static PFN_DIDev_GetDeviceState Real_DI_GetDeviceState = NULL;
-static PFN_DIDev_GetDeviceData  Real_DI_GetDeviceData  = NULL;
+static PFN_DIDev_Acquire        Real_DI_W_Acquire        = NULL;
+static PFN_DIDev_GetDeviceState Real_DI_W_GetDeviceState = NULL;
+static PFN_DIDev_GetDeviceData  Real_DI_W_GetDeviceData  = NULL;
 
-static HRESULT WINAPI Hook_DI_Acquire(void* pThis) {
+static PFN_DIDev_Acquire        Real_DI_A_Acquire        = NULL;
+static PFN_DIDev_GetDeviceState Real_DI_A_GetDeviceState = NULL;
+static PFN_DIDev_GetDeviceData  Real_DI_A_GetDeviceData  = NULL;
+
+// Device-kind cache (0=unknown, 1=mouse, 2=keyboard, 3=other) so GetDeviceData never
+// injects DIMOFS_BUTTON0 (0x0C) into a buffered keyboard device (where 0x0C is DIK_MINUS).
+enum { DI_KIND_UNKNOWN = 0, DI_KIND_MOUSE = 1, DI_KIND_KEYBOARD = 2, DI_KIND_OTHER = 3 };
+struct DiDevCacheEntry {
+    void* dev;
+    int kind;
+};
+static SRWLOCK g_diCacheLock = SRWLOCK_INIT;
+static DiDevCacheEntry g_diCache[16] = {};
+static int g_diCacheCount = 0;
+
+static int GetDiDeviceKind(void* pThis) {
+    if (!pThis) return DI_KIND_OTHER;
+
+    AcquireSRWLockShared(&g_diCacheLock);
+    for (int i = 0; i < g_diCacheCount; ++i) {
+        if (g_diCache[i].dev == pThis) {
+            int k = g_diCache[i].kind;
+            ReleaseSRWLockShared(&g_diCacheLock);
+            return k;
+        }
+    }
+    ReleaseSRWLockShared(&g_diCacheLock);
+
+    int detected = DI_KIND_OTHER;
+    __try {
+        void** vtbl = *(void***)pThis;
+        PFN_DIDev_GetCapabilities fnCaps = (PFN_DIDev_GetCapabilities)vtbl[3];
+        KirokuDiDevCaps caps = {};
+        caps.dwSize = sizeof(KirokuDiDevCaps);
+        if (SUCCEEDED(fnCaps(pThis, &caps))) {
+            BYTE baseType = (BYTE)(caps.dwDevType & 0xFF);
+            if (baseType == 0x12) {        // DI8DEVTYPE_MOUSE
+                detected = DI_KIND_MOUSE;
+            } else if (baseType == 0x13) { // DI8DEVTYPE_KEYBOARD
+                detected = DI_KIND_KEYBOARD;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        detected = DI_KIND_OTHER;
+    }
+
+    AcquireSRWLockExclusive(&g_diCacheLock);
+    int slot = -1;
+    for (int i = 0; i < g_diCacheCount; ++i) {
+        if (g_diCache[i].dev == pThis) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= 0) {
+        g_diCache[slot].kind = detected;
+    } else if (g_diCacheCount < 16) {
+        g_diCache[g_diCacheCount].dev = pThis;
+        g_diCache[g_diCacheCount].kind = detected;
+        g_diCacheCount++;
+    } else {
+        g_diCache[0].dev = pThis;
+        g_diCache[0].kind = detected;
+    }
+    ReleaseSRWLockExclusive(&g_diCacheLock);
+    return detected;
+}
+
+static HRESULT Handle_DI_Acquire(void* pThis, PFN_DIDev_Acquire realFn) {
     HWND game = g_gameHwnd;
     if (!IsEnabled() || IsGameTrulyForeground() || !game || !IsWindow(game)) {
-        return Real_DI_Acquire(pThis);
+        return realFn(pThis);
     }
-    // Pretend acquisition succeeded in background so DirectInput engines stay responsive
     return S_OK;
 }
 
-static HRESULT WINAPI Hook_DI_GetDeviceState(void* pThis, DWORD cbData, LPVOID lpvData) {
+static HRESULT Handle_DI_GetDeviceState(
+    void* pThis,
+    DWORD cbData,
+    LPVOID lpvData,
+    PFN_DIDev_GetDeviceState realFn
+) {
     HWND game = g_gameHwnd;
     if (!IsEnabled() || IsGameTrulyForeground() || !game || !IsWindow(game)) {
-        return Real_DI_GetDeviceState(pThis, cbData, lpvData);
+        return realFn(pThis, cbData, lpvData);
     }
     if (lpvData && cbData > 0) {
         ZeroMemory(lpvData, cbData);
@@ -270,36 +360,116 @@ static HRESULT WINAPI Hook_DI_GetDeviceState(void* pThis, DWORD cbData, LPVOID l
     return S_OK;
 }
 
-static HRESULT WINAPI Hook_DI_GetDeviceData(
+static HRESULT Handle_DI_GetDeviceData(
     void* pThis,
     DWORD cbObjectData,
     LPVOID rgdod,
     LPDWORD pdwInOut,
-    DWORD dwFlags
+    DWORD dwFlags,
+    PFN_DIDev_GetDeviceData realFn
 ) {
     HWND game = g_gameHwnd;
     if (!IsEnabled() || IsGameTrulyForeground() || !game || !IsWindow(game)) {
-        return Real_DI_GetDeviceData(pThis, cbObjectData, rgdod, pdwInOut, dwFlags);
+        return realFn(pThis, cbObjectData, rgdod, pdwInOut, dwFlags);
     }
     if (!pdwInOut) return S_OK;
 
-    LONG phase = InterlockedCompareExchange(&g_diBufferedPhase, 0, 0);
-    if ((phase == 1 || phase == 2) && rgdod && cbObjectData >= 16 && *pdwInOut >= 1) {
-        ZeroMemory(rgdod, cbObjectData);
-        DWORD* fields = (DWORD*)rgdod;
-        fields[0] = 12; // DIMOFS_BUTTON0
-        fields[1] = (phase == 1) ? 0x80 : 0x00;
-        fields[2] = GetTickCount();
-        fields[3] = (DWORD)InterlockedIncrement(&g_diSeq);
-        if ((dwFlags & 1) == 0) { // not DIGDD_PEEK
-            InterlockedCompareExchange(&g_diBufferedPhase, (phase == 1) ? 2 : 0, phase);
+    int kind = GetDiDeviceKind(pThis);
+    if (kind == DI_KIND_MOUSE) {
+        LONG phase = InterlockedCompareExchange(&g_diBufferedPhase, 0, 0);
+        if ((phase == 1 || phase == 2) && rgdod && cbObjectData >= 16 && *pdwInOut >= 1) {
+            ZeroMemory(rgdod, cbObjectData);
+            DWORD* fields = (DWORD*)rgdod;
+            fields[0] = 12; // DIMOFS_BUTTON0
+            fields[1] = (phase == 1) ? 0x80 : 0x00;
+            fields[2] = GetTickCount();
+            fields[3] = (DWORD)InterlockedIncrement(&g_diSeq);
+            if ((dwFlags & 1) == 0) { // not DIGDD_PEEK
+                InterlockedCompareExchange(&g_diBufferedPhase, (phase == 1) ? 2 : 0, phase);
+            }
+            *pdwInOut = 1;
+            return S_OK;
         }
-        *pdwInOut = 1;
-        return S_OK;
     }
 
     *pdwInOut = 0;
     return S_OK;
+}
+
+static HRESULT WINAPI Hook_DI_W_Acquire(void* pThis) {
+    return Handle_DI_Acquire(pThis, Real_DI_W_Acquire);
+}
+static HRESULT WINAPI Hook_DI_W_GetDeviceState(void* pThis, DWORD cbData, LPVOID lpvData) {
+    return Handle_DI_GetDeviceState(pThis, cbData, lpvData, Real_DI_W_GetDeviceState);
+}
+static HRESULT WINAPI Hook_DI_W_GetDeviceData(
+    void* pThis, DWORD cbObjectData, LPVOID rgdod, LPDWORD pdwInOut, DWORD dwFlags
+) {
+    return Handle_DI_GetDeviceData(pThis, cbObjectData, rgdod, pdwInOut, dwFlags, Real_DI_W_GetDeviceData);
+}
+
+static HRESULT WINAPI Hook_DI_A_Acquire(void* pThis) {
+    return Handle_DI_Acquire(pThis, Real_DI_A_Acquire);
+}
+static HRESULT WINAPI Hook_DI_A_GetDeviceState(void* pThis, DWORD cbData, LPVOID lpvData) {
+    return Handle_DI_GetDeviceState(pThis, cbData, lpvData, Real_DI_A_GetDeviceState);
+}
+static HRESULT WINAPI Hook_DI_A_GetDeviceData(
+    void* pThis, DWORD cbObjectData, LPVOID rgdod, LPDWORD pdwInOut, DWORD dwFlags
+) {
+    return Handle_DI_GetDeviceData(pThis, cbObjectData, rgdod, pdwInOut, dwFlags, Real_DI_A_GetDeviceData);
+}
+
+static BOOL HookDirectInputInterface(
+    PFN_DirectInput8Create pCreate,
+    REFGUID iid,
+    PFN_DIDev_Acquire* outRealAcquire,
+    PFN_DIDev_GetDeviceState* outRealState,
+    PFN_DIDev_GetDeviceData* outRealData,
+    PFN_DIDev_Acquire hookAcquire,
+    PFN_DIDev_GetDeviceState hookState,
+    PFN_DIDev_GetDeviceData hookData
+) {
+    BOOL hooked = FALSE;
+    __try {
+        void* pDI = NULL;
+        HRESULT hr = pCreate(GetModuleHandleW(NULL), 0x0800, iid, &pDI, NULL);
+        if (FAILED(hr) || !pDI) return FALSE;
+
+        void** diVtbl = *(void***)pDI;
+        PFN_DI8_CreateDevice fnCreateDev = (PFN_DI8_CreateDevice)diVtbl[3];
+        PFN_COM_Release fnReleaseDI = (PFN_COM_Release)diVtbl[2];
+
+        void* pDev = NULL;
+        hr = fnCreateDev(pDI, KIROKU_GUID_SysMouse, &pDev, NULL);
+        if (SUCCEEDED(hr) && pDev) {
+            void** devVtbl = *(void***)pDev;
+            PFN_COM_Release fnReleaseDev = (PFN_COM_Release)devVtbl[2];
+
+            DWORD oldProt = 0;
+            if (VirtualProtect(&devVtbl[7], sizeof(void*) * 4, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                if (devVtbl[7] != (void*)Hook_DI_W_Acquire && devVtbl[7] != (void*)Hook_DI_A_Acquire) {
+                    *outRealAcquire = (PFN_DIDev_Acquire)devVtbl[7];
+                    devVtbl[7] = (void*)hookAcquire;
+                }
+                if (devVtbl[9] != (void*)Hook_DI_W_GetDeviceState && devVtbl[9] != (void*)Hook_DI_A_GetDeviceState) {
+                    *outRealState = (PFN_DIDev_GetDeviceState)devVtbl[9];
+                    devVtbl[9] = (void*)hookState;
+                }
+                if (devVtbl[10] != (void*)Hook_DI_W_GetDeviceData && devVtbl[10] != (void*)Hook_DI_A_GetDeviceData) {
+                    *outRealData = (PFN_DIDev_GetDeviceData)devVtbl[10];
+                    devVtbl[10] = (void*)hookData;
+                }
+                VirtualProtect(&devVtbl[7], sizeof(void*) * 4, oldProt, &oldProt);
+                hooked = TRUE;
+            }
+            fnReleaseDev(pDev);
+        }
+        fnReleaseDI(pDI);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        hooked = FALSE;
+    }
+    return hooked;
 }
 
 static void TryHookDirectInput8() {
@@ -312,45 +482,19 @@ static void TryHookDirectInput8() {
         (PFN_DirectInput8Create)GetProcAddress(hDI, "DirectInput8Create");
     if (!pCreate) return;
 
-    __try {
-        void* pDI = NULL;
-        HRESULT hr = pCreate(GetModuleHandleW(NULL), 0x0800, KIROKU_IID_IDirectInput8W, &pDI, NULL);
-        if (FAILED(hr) || !pDI) return;
+    BOOL okW = HookDirectInputInterface(
+        pCreate, KIROKU_IID_IDirectInput8W,
+        &Real_DI_W_Acquire, &Real_DI_W_GetDeviceState, &Real_DI_W_GetDeviceData,
+        Hook_DI_W_Acquire, Hook_DI_W_GetDeviceState, Hook_DI_W_GetDeviceData
+    );
+    BOOL okA = HookDirectInputInterface(
+        pCreate, KIROKU_IID_IDirectInput8A,
+        &Real_DI_A_Acquire, &Real_DI_A_GetDeviceState, &Real_DI_A_GetDeviceData,
+        Hook_DI_A_Acquire, Hook_DI_A_GetDeviceState, Hook_DI_A_GetDeviceData
+    );
 
-        void** diVtbl = *(void***)pDI;
-        PFN_DI8_CreateDevice fnCreateDev = (PFN_DI8_CreateDevice)diVtbl[3];
-        PFN_COM_Release fnReleaseDI = (PFN_COM_Release)diVtbl[2];
-
-        void* pDev = NULL;
-        hr = fnCreateDev(pDI, KIROKU_GUID_SysMouse, &pDev, NULL);
-        if (SUCCEEDED(hr) && pDev) {
-            void** devVtbl = *(void***)pDev;
-            PFN_COM_Release fnReleaseDev = (PFN_COM_Release)devVtbl[2];
-
-            if (devVtbl[7] != (void*)Hook_DI_Acquire &&
-                devVtbl[9] != (void*)Hook_DI_GetDeviceState &&
-                devVtbl[10] != (void*)Hook_DI_GetDeviceData) {
-
-                Real_DI_Acquire        = (PFN_DIDev_Acquire)devVtbl[7];
-                Real_DI_GetDeviceState = (PFN_DIDev_GetDeviceState)devVtbl[9];
-                Real_DI_GetDeviceData  = (PFN_DIDev_GetDeviceData)devVtbl[10];
-
-                DWORD oldProt = 0;
-                if (VirtualProtect(&devVtbl[7], sizeof(void*) * 4, PAGE_EXECUTE_READWRITE, &oldProt)) {
-                    devVtbl[7]  = (void*)Hook_DI_Acquire;
-                    devVtbl[9]  = (void*)Hook_DI_GetDeviceState;
-                    devVtbl[10] = (void*)Hook_DI_GetDeviceData;
-                    VirtualProtect(&devVtbl[7], sizeof(void*) * 4, oldProt, &oldProt);
-                    InterlockedExchange(&g_diHooked, 1);
-                }
-            } else {
-                InterlockedExchange(&g_diHooked, 1);
-            }
-            fnReleaseDev(pDev);
-        }
-        fnReleaseDI(pDI);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        // Safely ignore if engine/DRM blocks temporary COM device creation
+    if (okW || okA) {
+        InterlockedExchange(&g_diHooked, 1);
     }
 }
 
