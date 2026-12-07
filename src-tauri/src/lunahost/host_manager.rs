@@ -563,6 +563,7 @@ impl HostManager {
 
         if !sel_still_exists {
             *self.selected_thread_key.write() = None;
+            self.detector.lock().set_primary_thread(None);
             self.manual_or_saved_locked
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
@@ -750,6 +751,9 @@ impl HostManager {
         drop(threads);
         if !sel_exists {
             *self.selected_thread_key.write() = None;
+            self.detector.lock().set_primary_thread(None);
+            self.manual_or_saved_locked
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         self.emit_state();
     }
