@@ -1440,6 +1440,20 @@ impl HostManager {
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
+
+                // Clean up any Knife WebSocket processes that have exited (since LunaHost
+                // never monitors them, ProcessDisconnected would not otherwise fire).
+                let stale_knife_pids: Vec<u32> = mgr
+                    .attached
+                    .read()
+                    .values()
+                    .filter(|p| p.is_knife && query_process_info(p.pid).is_none())
+                    .map(|p| p.pid)
+                    .collect();
+                for pid in stale_knife_pids {
+                    send_host_event(HostEvent::ProcessDisconnected(pid));
+                }
+
                 let cfg = mgr.config.read().clone();
                 if !cfg.auto_attach || !mgr.attached.read().is_empty() {
                     continue;
