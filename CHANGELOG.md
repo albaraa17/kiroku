@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.0 (2026-12-07)
+
+**Full Changelog**: https://github.com/albaraa17/kiroku/compare/v1.2.0...v1.3.0
+
 ## 1.2.0 (2026-12-04)
 
 ## What's Changed
