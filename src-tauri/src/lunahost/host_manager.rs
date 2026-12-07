@@ -756,7 +756,14 @@ impl HostManager {
 
     pub fn update_config(&self, mut new_cfg: AppConfig) -> Result<()> {
         new_cfg.sanitize();
-        let was_bg_bypass = self.config.read().background_input_bypass;
+        let (was_bg_bypass, prev_flush_delay, prev_codepage) = {
+            let old = self.config.read();
+            (
+                old.background_input_bypass,
+                old.flush_delay,
+                old.default_codepage,
+            )
+        };
         if new_cfg.background_input_bypass && !was_bg_bypass {
             let lunahook_dir = self.resources_dir.join("lunahook");
             for p in self.attached.read().values().filter(|p| !p.is_knife) {
@@ -764,9 +771,34 @@ impl HostManager {
             }
         }
         if let Some(lib) = &self.lib {
+            // Preserve an attached game's saved per-game overrides unless the user
+            // explicitly changed global flush_delay / default_codepage in this update.
+            let active_exe = self
+                .attached
+                .read()
+                .values()
+                .find(|p| !p.is_knife)
+                .map(|p| p.exe_path.clone());
+            let saved = active_exe
+                .as_deref()
+                .and_then(|exe| Self::find_saved_hook_in_map(&new_cfg.saved_hooks, exe));
+            let effective_fd = if new_cfg.flush_delay != prev_flush_delay {
+                new_cfg.flush_delay
+            } else {
+                saved
+                    .and_then(|s| s.custom_flush_delay)
+                    .unwrap_or(new_cfg.flush_delay)
+            };
+            let effective_cp = if new_cfg.default_codepage != prev_codepage {
+                new_cfg.default_codepage
+            } else {
+                saved
+                    .and_then(|s| s.custom_codepage)
+                    .unwrap_or(new_cfg.default_codepage)
+            };
             lib.apply_settings(
-                new_cfg.flush_delay,
-                new_cfg.default_codepage,
+                effective_fd,
+                effective_cp,
                 new_cfg.max_buffer_size,
                 new_cfg.max_history_size,
                 new_cfg.enable_pc_hooks,
