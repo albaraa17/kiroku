@@ -1440,53 +1440,59 @@ impl HostManager {
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-
-                // Clean up any Knife WebSocket processes that have exited (since LunaHost
-                // never monitors them, ProcessDisconnected would not otherwise fire).
-                let stale_knife_pids: Vec<u32> = mgr
-                    .attached
-                    .read()
-                    .values()
-                    .filter(|p| p.is_knife && query_process_info(p.pid).is_none())
-                    .map(|p| p.pid)
-                    .collect();
-                for pid in stale_knife_pids {
-                    send_host_event(HostEvent::ProcessDisconnected(pid));
-                }
-
-                let cfg = mgr.config.read().clone();
-                if !cfg.auto_attach || !mgr.attached.read().is_empty() {
-                    continue;
-                }
-                let combined_exes = cfg.combined_auto_attach_exes();
-                let procs = list_windowed_processes_fast(&combined_exes);
-                let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
-                mgr.user_detached_pids
-                    .write()
-                    .retain(|pid| live_pids.contains(pid));
-
-                for proc_entry in procs {
-                    if mgr.user_detached_pids.read().contains(&proc_entry.pid) {
-                        continue;
+                let mgr_tick = Arc::clone(&mgr);
+                let _ = tokio::task::spawn_blocking(move || {
+                    // Clean up any Knife WebSocket processes that have exited (since LunaHost
+                    // never monitors them, ProcessDisconnected would not otherwise fire).
+                    let knife_pids: Vec<u32> = mgr_tick
+                        .attached
+                        .read()
+                        .values()
+                        .filter(|p| p.is_knife)
+                        .map(|p| p.pid)
+                        .collect();
+                    for pid in knife_pids {
+                        if query_process_info(pid).is_none() {
+                            send_host_event(HostEvent::ProcessDisconnected(pid));
+                        }
                     }
-                    if proc_entry.is_knife && cfg.knife_ws_enabled {
-                        let _ = mgr.attach_process(proc_entry.pid);
+
+                    let cfg = mgr_tick.config.read().clone();
+                    if !cfg.auto_attach || !mgr_tick.attached.read().is_empty() {
+                        return;
+                    }
+                    let combined_exes = cfg.combined_auto_attach_exes();
+                    let procs = list_windowed_processes_fast(&combined_exes);
+                    let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+                    mgr_tick
+                        .user_detached_pids
+                        .write()
+                        .retain(|pid| live_pids.contains(pid));
+
+                    for proc_entry in procs {
+                        if mgr_tick.user_detached_pids.read().contains(&proc_entry.pid) {
+                            continue;
+                        }
+                        if proc_entry.is_knife && cfg.knife_ws_enabled {
+                            let _ = mgr_tick.attach_process(proc_entry.pid);
+                            break;
+                        }
+                        if !proc_entry.is_saved {
+                            continue;
+                        }
+                        let is_tadoku_game = cfg.is_tadoku_library_exe(&proc_entry.exe_path);
+                        if cfg.auto_attach_saved_only
+                            && !is_tadoku_game
+                            && Self::find_saved_hook_in_map(&cfg.saved_hooks, &proc_entry.exe_path)
+                                .is_none()
+                        {
+                            continue;
+                        }
+                        let _ = mgr_tick.attach_process(proc_entry.pid);
                         break;
                     }
-                    if !proc_entry.is_saved {
-                        continue;
-                    }
-                    let is_tadoku_game = cfg.is_tadoku_library_exe(&proc_entry.exe_path);
-                    if cfg.auto_attach_saved_only
-                        && !is_tadoku_game
-                        && Self::find_saved_hook_in_map(&cfg.saved_hooks, &proc_entry.exe_path)
-                            .is_none()
-                    {
-                        continue;
-                    }
-                    let _ = mgr.attach_process(proc_entry.pid);
-                    break;
-                }
+                })
+                .await;
             }
         });
     }
