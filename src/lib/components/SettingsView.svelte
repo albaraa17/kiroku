@@ -231,6 +231,42 @@
               />
             </div>
           </div>
+          <div class="field-box">
+            <label for="advance-hotkey-select">
+              Built-In Advance Hotkey (Replaces AHK)
+              <span class="hint">Advances attached game (passes through normally when no game is attached). Press <code>Win + Key</code> to toggle Background / Focus mode per game.</span>
+            </label>
+            <div class="slider-row">
+              <select
+                id="advance-hotkey-select"
+                value={appStore.config.advance_hotkey}
+                onchange={(e) =>
+                  updateConfigField(
+                    'advance_hotkey',
+                    (e.currentTarget as HTMLSelectElement).value,
+                  )}
+              >
+                <option value="AppsKey">AppsKey (Menu Key)</option>
+                <option value="Backslash">\ (Backslash)</option>
+                <option value="Insert">Insert</option>
+                <option value="Pause">Pause / Break</option>
+                <option value="F13">F13</option>
+                <option value="Numpad0">Numpad 0</option>
+              </select>
+              <label class="switch">
+                <input
+                  type="checkbox"
+                  checked={appStore.config.advance_hotkey_enabled}
+                  onchange={() =>
+                    updateConfigField(
+                      'advance_hotkey_enabled',
+                      !appStore.config!.advance_hotkey_enabled,
+                    )}
+                />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
         </div>
 
         <div class="switches-grid">
@@ -328,8 +364,8 @@
 
           <div class="switch-card">
             <div>
-              <strong>Background Input Bypass (0ms ControlClick)</strong>
-              <p>Allows attached VNs to accept instant background AHK ControlClick while blocking accidental clicks from Chrome</p>
+              <strong>Background Input Bypass (Universal 0ms Click)</strong>
+              <p>Allows attached VNs (Win32, GetKeyboardState, WindowFromPoint, DirectInput8 &amp; RawInput) to accept 0ms background clicks while blocking accidental Chrome/Anki keyboard &amp; mouse leaks</p>
             </div>
             <label class="switch">
               <input

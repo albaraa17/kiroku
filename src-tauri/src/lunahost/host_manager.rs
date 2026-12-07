@@ -1,4 +1,7 @@
 use crate::backlog::{BacklogDetector, Candidate, Config as BacklogConfig, ThreadKey};
+use crate::input::advance_hotkey::{
+    self, HotkeyAction, send_background_click, send_bginput_control, send_focus_enter,
+};
 use crate::lunahost::ffi::{
     LunaHostLibrary, ThreadParam, cstr_ptr_to_string, wide_ptr_to_string,
 };
@@ -186,6 +189,7 @@ pub struct DashboardSnapshot {
     pub console_logs: Vec<String>,
     pub total_session_chars: u64,
     pub total_session_sentences: u64,
+    pub active_input_mode: String,
 }
 
 pub struct HostManager {
@@ -319,6 +323,7 @@ impl HostManager {
 
         manager.spawn_event_loop(event_rx);
         manager.spawn_auto_attach_watcher();
+        manager.spawn_advance_hotkey_service();
 
         Ok(manager)
     }
@@ -385,6 +390,13 @@ impl HostManager {
             self.attached.read().values().cloned().collect();
         attached_processes.sort_by_key(|p| p.pid);
 
+        let active_input_mode = attached_processes
+            .iter()
+            .find(|p| !p.is_knife)
+            .or_else(|| attached_processes.first())
+            .map(|p| self.config.read().game_input_mode(&p.exe_path).to_string())
+            .unwrap_or_else(|| "background".to_string());
+
         DashboardSnapshot {
             attached_processes,
             threads,
@@ -400,6 +412,7 @@ impl HostManager {
             total_session_sentences: self
                 .session_sentences
                 .load(std::sync::atomic::Ordering::Relaxed),
+            active_input_mode,
         }
     }
 
@@ -485,8 +498,16 @@ impl HostManager {
                 return Err(e);
             }
         }
-        if self.config.read().background_input_bypass {
+        let (bg_bypass_on, game_mode) = {
+            let cfg = self.config.read();
+            (
+                cfg.background_input_bypass,
+                cfg.game_input_mode(&exe_path).to_string(),
+            )
+        };
+        if bg_bypass_on && game_mode != "focus" {
             let _ = inject_bginput_dll(&lunahook_dir, pid, is_64bit);
+            send_bginput_control(pid, true);
         }
 
         self.attached.write().insert(
@@ -553,6 +574,7 @@ impl HostManager {
 
         if let Some(proc_info) = &removed_proc {
             if !proc_info.is_knife {
+                send_bginput_control(pid, false);
                 if let Some(lib) = &self.lib {
                     lib.detach_process(pid);
                 }
@@ -624,10 +646,118 @@ impl HostManager {
             .find(|p| !p.is_knife)
             .or_else(|| attached.values().next())
         {
+            advance_hotkey::set_has_attached_game(true);
             write_luna_game_bridge_json(proc_info.pid, &proc_info.name, "");
         } else {
+            advance_hotkey::set_has_attached_game(false);
             write_luna_game_bridge_json(0, "", "");
         }
+    }
+
+    fn spawn_advance_hotkey_service(self: &Arc<Self>) {
+        let cfg = self.config.read();
+        advance_hotkey::update_hotkey_state(cfg.advance_hotkey_enabled, &cfg.advance_hotkey);
+        drop(cfg);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<HotkeyAction>();
+        advance_hotkey::start_hotkey_listener(tx);
+
+        let mgr = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            while let Some(action) = rx.recv().await {
+                let mgr_clone = Arc::clone(&mgr);
+                match action {
+                    HotkeyAction::Advance => {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            mgr_clone.trigger_advance_input();
+                        })
+                        .await;
+                    }
+                    HotkeyAction::ToggleMode => {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            mgr_clone.toggle_active_game_input_mode();
+                        })
+                        .await;
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn trigger_advance_input(&self) {
+        let target = {
+            let attached = self.attached.read();
+            attached
+                .values()
+                .find(|p| !p.is_knife)
+                .or_else(|| attached.values().next())
+                .map(|p| (p.pid, p.exe_path.clone()))
+        };
+        let Some((pid, exe_path)) = target else {
+            return;
+        };
+        let mode = self.config.read().game_input_mode(&exe_path);
+        if mode == "focus" {
+            send_focus_enter(pid);
+        } else {
+            send_background_click(pid);
+        }
+    }
+
+    pub fn toggle_active_game_input_mode(&self) -> String {
+        let target = {
+            let attached = self.attached.read();
+            attached
+                .values()
+                .find(|p| !p.is_knife)
+                .or_else(|| attached.values().next())
+                .cloned()
+        };
+        let Some(proc_info) = target else {
+            return "background".to_string();
+        };
+
+        let next_mode = {
+            let mut cfg = self.config.write();
+            let cur = cfg.game_input_mode(&proc_info.exe_path);
+            let next = if cur == "focus" {
+                "background"
+            } else {
+                "focus"
+            };
+            cfg.set_game_input_mode(&proc_info.exe_path, next);
+            let _ = cfg.save(&self.config_path);
+            next.to_string()
+        };
+
+        if !proc_info.is_knife {
+            if next_mode == "focus" {
+                send_bginput_control(proc_info.pid, false);
+            } else if self.config.read().background_input_bypass {
+                let lunahook_dir = self.resources_dir.join("lunahook");
+                let _ = inject_bginput_dll(&lunahook_dir, proc_info.pid, proc_info.is_64bit);
+                send_bginput_control(proc_info.pid, true);
+            }
+        }
+
+        self.push_log(format!(
+            "Switched {} input advance mode -> {}",
+            proc_info.name,
+            if next_mode == "focus" {
+                "Focus Mode (ForceActivate + Enter)"
+            } else {
+                "Background Mode (0ms Silent Click)"
+            }
+        ));
+        let _ = self.app_handle.emit(
+            "input_mode_changed",
+            serde_json::json!({
+                "game": proc_info.name,
+                "mode": next_mode,
+            }),
+        );
+        self.emit_state();
+        next_mode
     }
 
     pub fn select_thread(&self, key: Option<String>, remember_for_exe: bool) {
@@ -789,12 +919,30 @@ impl HostManager {
                 old.start_minimized,
             )
         };
-        if new_cfg.background_input_bypass && !was_bg_bypass {
+        if new_cfg.background_input_bypass != was_bg_bypass {
             let lunahook_dir = self.resources_dir.join("lunahook");
-            for p in self.attached.read().values().filter(|p| !p.is_knife) {
-                let _ = inject_bginput_dll(&lunahook_dir, p.pid, p.is_64bit);
+            let native_procs: Vec<AttachedProcess> = self
+                .attached
+                .read()
+                .values()
+                .filter(|p| !p.is_knife)
+                .cloned()
+                .collect();
+            for p in native_procs {
+                if new_cfg.background_input_bypass
+                    && new_cfg.game_input_mode(&p.exe_path) != "focus"
+                {
+                    let _ = inject_bginput_dll(&lunahook_dir, p.pid, p.is_64bit);
+                    send_bginput_control(p.pid, true);
+                } else {
+                    send_bginput_control(p.pid, false);
+                }
             }
         }
+        advance_hotkey::update_hotkey_state(
+            new_cfg.advance_hotkey_enabled,
+            &new_cfg.advance_hotkey,
+        );
         let mut effective_fd = new_cfg.flush_delay;
         if let Some(lib) = &self.lib {
             // Preserve an attached game's saved per-game overrides unless the user

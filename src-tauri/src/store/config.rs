@@ -73,6 +73,10 @@ fn default_skip_settle_ms() -> u64 {
     120
 }
 
+fn default_advance_hotkey() -> String {
+    "AppsKey".to_string()
+}
+
 pub fn next_rule_id(prefix: &str) -> String {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -190,6 +194,12 @@ pub struct AppConfig {
     pub sync_tadoku_games: bool,
     pub auto_select_best_hook: bool,
     pub background_input_bypass: bool,
+    #[serde(default = "default_true")]
+    pub advance_hotkey_enabled: bool,
+    #[serde(default = "default_advance_hotkey")]
+    pub advance_hotkey: String,
+    #[serde(default)]
+    pub game_input_modes: HashMap<String, String>,
 
     // 2. Output & Bridge Settings
     pub ws_broadcast_enabled: bool,
@@ -248,6 +258,9 @@ impl Default for AppConfig {
             sync_tadoku_games: true,
             auto_select_best_hook: true,
             background_input_bypass: true,
+            advance_hotkey_enabled: true,
+            advance_hotkey: default_advance_hotkey(),
+            game_input_modes: HashMap::new(),
 
             ws_broadcast_enabled: true,
             ws_broadcast_port: 9001,
@@ -331,6 +344,35 @@ impl AppConfig {
         get_tadoku_library_exes()
             .iter()
             .any(|t_exe| same_game_path(exe_path, t_exe))
+    }
+
+    pub fn game_input_mode(&self, exe_path: &str) -> &'static str {
+        if let Some(exact) = self.game_input_modes.get(exe_path) {
+            return if exact.eq_ignore_ascii_case("focus") {
+                "focus"
+            } else {
+                "background"
+            };
+        }
+        for (k, v) in &self.game_input_modes {
+            if same_game_path(k, exe_path) {
+                return if v.eq_ignore_ascii_case("focus") {
+                    "focus"
+                } else {
+                    "background"
+                };
+            }
+        }
+        "background"
+    }
+
+    pub fn set_game_input_mode(&mut self, exe_path: &str, mode: &str) {
+        self.game_input_modes
+            .retain(|k, _| !same_game_path(k, exe_path));
+        if mode.eq_ignore_ascii_case("focus") {
+            self.game_input_modes
+                .insert(exe_path.to_string(), "focus".to_string());
+        }
     }
 
     pub fn sanitize(&mut self) {
@@ -695,7 +737,24 @@ mod tests {
         let sp_moved = r"F:\Games\Summer Pockets REFLECTION BLU\SiglusEngine.exe";
 
         assert!(!same_game_path(sp, rw), "Different games sharing SiglusEngine.exe must NOT match");
-        assert!(same_game_path(sp, sp_moved), "Same game folder on a different drive should match");
+        assert!(
+            same_game_path(sp, sp_moved),
+            "Same game folder on a different drive should match"
+        );
+    }
+
+    #[test]
+    fn test_per_game_input_mode_matches_across_drives() {
+        let mut cfg = AppConfig::default();
+        let path_d = r"D:\VNs\Hatsuyuki_Sakura\hatsuyuki.exe";
+        let path_e = r"E:\VNs\Hatsuyuki_Sakura\hatsuyuki.exe";
+        assert_eq!(cfg.game_input_mode(path_d), "background");
+        cfg.set_game_input_mode(path_d, "focus");
+        assert_eq!(cfg.game_input_mode(path_d), "focus");
+        assert_eq!(cfg.game_input_mode(path_e), "focus");
+        cfg.set_game_input_mode(path_e, "background");
+        assert_eq!(cfg.game_input_mode(path_d), "background");
+        assert!(cfg.game_input_modes.is_empty());
     }
 
     #[cfg(windows)]

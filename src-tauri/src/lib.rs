@@ -1,4 +1,5 @@
 pub mod backlog;
+pub mod input;
 pub mod lunahost;
 pub mod pipeline;
 pub mod process;
@@ -135,6 +136,11 @@ fn broadcast_test_sentence(
 #[tauri::command]
 fn release_last_suppressed(mgr: State<'_, Arc<HostManager>>) -> Option<String> {
     mgr.release_last_suppressed()
+}
+
+#[tauri::command]
+fn toggle_game_input_mode(mgr: State<'_, Arc<HostManager>>) -> String {
+    mgr.toggle_active_game_input_mode()
 }
 
 #[tauri::command]
@@ -315,6 +321,7 @@ pub fn run() {
             copy_to_clipboard,
             import_legacy_config_file,
             release_last_suppressed,
+            toggle_game_input_mode,
             minimize_to_tray_zero_ram,
         ])
         .build(tauri::generate_context!())

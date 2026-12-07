@@ -203,6 +203,18 @@
           Flood Guard {appStore.config.flood_guard_enabled ? 'ON' : 'OFF'}
         </button>
 
+        {#if attachedProc && appStore.config.advance_hotkey_enabled}
+          <button
+            class="toggle-pill"
+            class:active={appStore.snapshot.active_input_mode === 'focus'}
+            onclick={() => appStore.toggleGameInputMode()}
+            title="Per-game advance mode for {appStore.config.advance_hotkey} (Win + {appStore.config.advance_hotkey} also toggles). BG = 0ms silent click; Focus = Magpie-safe ForceActivate + Enter."
+          >
+            <i class="fa-solid fa-keyboard"></i>
+            {appStore.snapshot.active_input_mode === 'focus' ? 'Input: Focus' : 'Input: BG (0ms)'}
+          </button>
+        {/if}
+
         <button
           class="action-btn"
           onclick={() => appStore.insertPcHooks(0)}

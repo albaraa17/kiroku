@@ -63,6 +63,9 @@ export interface AppConfig {
   sync_tadoku_games: boolean;
   auto_select_best_hook: boolean;
   background_input_bypass: boolean;
+  advance_hotkey_enabled: boolean;
+  advance_hotkey: string;
+  game_input_modes: Record<string, string>;
 
   ws_broadcast_enabled: boolean;
   ws_broadcast_port: number;
@@ -155,6 +158,7 @@ export interface DashboardSnapshot {
   console_logs: string[];
   total_session_chars: number;
   total_session_sentences: number;
+  active_input_mode: string;
 }
 
 export type NavTab = 'console' | 'processes' | 'cleanup' | 'settings';

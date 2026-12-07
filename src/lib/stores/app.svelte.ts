@@ -22,6 +22,7 @@ class AppStateStore {
     console_logs: [],
     total_session_chars: 0,
     total_session_sentences: 0,
+    active_input_mode: 'background',
   });
   config = $state<AppConfig | null>(null);
   processes = $state<ProcessEntry[]>([]);
@@ -29,6 +30,7 @@ class AppStateStore {
 
   private unlistenDashboard: UnlistenFn | null = null;
   private unlistenBacklog: UnlistenFn | null = null;
+  private unlistenInputMode: UnlistenFn | null = null;
 
   async init() {
     try {
@@ -43,6 +45,17 @@ class AppStateStore {
         'backlog_suppressed',
         (event) => {
           console.debug('[Backlog Flood Guard] Suppressed replay line:', event.payload);
+        },
+      );
+
+      this.unlistenInputMode = await listen<{ game: string; mode: string }>(
+        'input_mode_changed',
+        (event) => {
+          const label =
+            event.payload.mode === 'focus'
+              ? 'Focus Mode (ForceActivate + Enter)'
+              : 'Background Mode (0ms Silent Click)';
+          toast.info(`${event.payload.game}: ${label}`);
         },
       );
 
@@ -66,6 +79,10 @@ class AppStateStore {
     if (this.unlistenBacklog) {
       this.unlistenBacklog();
       this.unlistenBacklog = null;
+    }
+    if (this.unlistenInputMode) {
+      this.unlistenInputMode();
+      this.unlistenInputMode = null;
     }
   }
 
@@ -192,6 +209,15 @@ class AppStateStore {
       }
     } catch (err) {
       toast.error(`Release failed: ${err}`);
+    }
+  }
+
+  async toggleGameInputMode() {
+    try {
+      await invoke<string>('toggle_game_input_mode');
+      this.config = await invoke<AppConfig>('get_config');
+    } catch (err) {
+      toast.error(`Failed to toggle input mode: ${err}`);
     }
   }
 
