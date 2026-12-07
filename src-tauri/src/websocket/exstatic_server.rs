@@ -178,9 +178,19 @@ impl ExStaticBroadcastServer {
 
         loop {
             tokio::select! {
-                Ok(payload) = rx.recv() => {
-                    if let Some(msg) = self.format_for_client(&payload, mode) {
-                        if write.send(Message::Text(msg)).await.is_err() {
+                recv_res = rx.recv() => {
+                    match recv_res {
+                        Ok(payload) => {
+                            if let Some(msg) = self.format_for_client(&payload, mode) {
+                                if write.send(Message::Text(msg)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!("exSTATic WebSocket client lagged behind by {} messages", skipped);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
                             break;
                         }
                     }

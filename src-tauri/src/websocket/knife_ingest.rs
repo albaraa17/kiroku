@@ -44,7 +44,10 @@ impl KnifeIngestClient {
     }
 
     pub fn set_forbidden_port(&self, port: u16) {
-        self.forbidden_port.store(port, Ordering::Relaxed);
+        let old = self.forbidden_port.swap(port, Ordering::Relaxed);
+        if old != port {
+            self.reconnect_notify.notify_one();
+        }
     }
 
     pub fn update_config(&self, enabled: bool, url: &str) {
@@ -102,8 +105,21 @@ impl KnifeIngestClient {
 
     fn is_self_broadcast_url(&self, url: &str) -> bool {
         let port = self.forbidden_port.load(Ordering::Relaxed);
-        let suffix = format!(":{}", port);
-        (url.contains("127.0.0.1") || url.contains("localhost")) && url.ends_with(&suffix)
+        let without_scheme = url
+            .trim()
+            .strip_prefix("ws://")
+            .or_else(|| url.trim().strip_prefix("wss://"))
+            .unwrap_or(url.trim());
+        let authority = without_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let Some((host, port_str)) = authority.rsplit_once(':') else {
+            return false;
+        };
+        let is_local = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+        is_local && port_str.parse::<u16>().ok() == Some(port)
     }
 
     fn spawn_worker(self: &Arc<Self>, sentence_tx: mpsc::UnboundedSender<String>) {
