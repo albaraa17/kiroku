@@ -356,8 +356,9 @@ fn normalize(raw: &str) -> Normalized {
             }
         } else if let Some(q_idx) = line.find(['「', '『']) {
             // Unbracketed speaker name directly preceding quote (e.g. 小倉朝日「...」, 桜小路ルナ「...」)
-            // Matched purely by structure (1..=12 non-punctuation chars), regardless of kanji weight.
-            if q_idx > 0 {
+            // Matched purely by structure (1..=12 non-punctuation chars) and only when the line
+            // doesn't continue into narration after the closing quote (e.g. `彼女は急に「…」と呟いた。`).
+            if q_idx > 0 && line.ends_with(['」', '』']) {
                 let prefix = &line[..q_idx];
                 let prefix_chars: Vec<char> =
                     prefix.chars().filter(|c| !c.is_whitespace()).collect();
@@ -372,6 +373,30 @@ fn normalize(raw: &str) -> Normalized {
                     let name: String = prefix_chars.into_iter().collect();
                     n.names.push(name);
                     line = &line[q_idx..];
+                }
+            }
+        } else if let Some(c_idx) = line.find(':') {
+            // Colon-delimited backlog speaker prefix (e.g. `ルナ：今日は…` or `Luna: Hello…`,
+            // where fullwidth `：` has already been folded to ASCII `:` by `map_char`).
+            let after_colon = &line[c_idx + 1..];
+            if c_idx > 0 && !after_colon.starts_with("//") {
+                let prefix = &line[..c_idx];
+                let prefix_chars: Vec<char> =
+                    prefix.chars().filter(|c| !c.is_whitespace()).collect();
+                let has_non_digit = prefix_chars.iter().any(|c| !c.is_ascii_digit());
+                if (1..=12).contains(&prefix_chars.len())
+                    && has_non_digit
+                    && !after_colon.trim().is_empty()
+                    && !prefix_chars.iter().any(|&c| {
+                        matches!(
+                            c,
+                            '。' | '、' | '！' | '？' | '!' | '?' | '.' | ',' | '…' | '―' | '—'
+                        )
+                    })
+                {
+                    let name: String = prefix_chars.into_iter().collect();
+                    n.names.push(name);
+                    line = after_colon.trim_start();
                 }
             }
         }
@@ -784,17 +809,24 @@ fn analyze_history(n: &Normalized, hist: &History, names: &HashSet<String>) -> H
                 let last_seg_start = n.seg_starts[last_i];
                 let prefix_hits: Vec<&Hit> =
                     dedup_hits.iter().filter(|h| h.end <= last_seg_start).collect();
+                let starts_at_zero = prefix_hits.first().is_some_and(|h| h.start == 0);
                 let hits_tail = prefix_hits.last().is_some_and(|h| h.seq == tail_seq);
                 let forward_order = prefix_hits.windows(2).all(|w| w[0].seq < w[1].seq);
-                if hits_tail && forward_order {
+                if starts_at_zero && hits_tail && forward_order {
                     // Collect all trailing contiguous novel segments (usually just `last_i`).
                     let mut first_novel = last_i;
                     while first_novel > 0 && seg_cov_chars[first_novel - 1] == 0 {
                         first_novel -= 1;
                     }
-                    let novel_text = n.seg_orig[first_novel..cnt].join("\n");
-                    if !novel_text.trim().is_empty() {
-                        out.nvl_novel_tail = Some(novel_text);
+                    // Every prefix segment before `first_novel` must be fully covered (no uncovered
+                    // narration like `と呟いた。` remaining on the same line as a quoted sentence).
+                    let prefix_fully_covered = (0..first_novel)
+                        .all(|i| seg_cov_chars[i] == seg_total_chars[i] && seg_total_chars[i] > 0);
+                    if prefix_fully_covered {
+                        let novel_text = n.seg_orig[first_novel..cnt].join("\n");
+                        if !novel_text.trim().is_empty() {
+                            out.nvl_novel_tail = Some(novel_text);
+                        }
                     }
                 }
             }
@@ -1702,5 +1734,54 @@ mod tests {
         assert_eq!(reasons(&o), vec![Reason::SkipDump]);
         let o_land = s.tick(1200);
         assert_eq!(texts(&o_land.emit), vec!["組長「さて、そろそろ本題に入ろうか」"]);
+    }
+
+    #[test]
+    fn fn10_colon_formatted_backlog_without_brackets_is_suppressed() {
+        let mut s = Sim::new();
+        let t = s.read(0, 2000, &STORY[..5]);
+        // Backlog drops 「」 and formats speaker with fullwidth colon `ルナ：` or ASCII `Luna: `
+        let replay_fw = "ルナ：今日はいい天気だね、散歩でもしようか";
+        let o1 = s.line(t + 5000, replay_fw);
+        assert!(o1.emit.is_empty() && !o1.held);
+        assert_eq!(reasons(&o1), vec![Reason::BacklogScroll]);
+
+        let replay_ascii = "Luna: うん、駅前の公園まで歩いてみよう";
+        let o2 = s.line(t + 5500, replay_ascii);
+        assert!(o2.emit.is_empty() && !o2.held);
+        assert_eq!(reasons(&o2), vec![Reason::BacklogScroll]);
+    }
+
+    #[test]
+    fn fp12_pending_repeat_followed_by_fast_live_line_flushes_both_in_order() {
+        let mut s = Sim::new();
+        let mut script: Vec<&str> = vec!["「わかりました」"];
+        script.extend_from_slice(&STORY[..8]);
+        let t = s.read(0, 2000, &script);
+
+        // Older 6..=13 char repeat enters Pending; brand-new live line arrives 100ms later
+        let o1 = s.line(t + 10_000, "「わかりました」");
+        assert!(o1.held && o1.emit.is_empty() && o1.suppressed.is_empty());
+
+        let o2 = s.line(t + 10_100, STORY[8]);
+        assert_eq!(texts(&o2.emit), vec!["「わかりました」", STORY[8]]);
+        assert!(o2.suppressed.is_empty());
+    }
+
+    #[test]
+    fn fp13_nvl_m1_line2_append_extracts_tail_while_mid_sentence_quote_stays_intact() {
+        // M = 1 NVL append: L1 -> L1\nL2 emits only L2
+        let mut s = Sim::new();
+        let t = s.read(0, 2000, &[STORY[0]]);
+        let page2 = format!("{}\n{}", STORY[0], STORY[1]);
+        let o = s.line(t + 2000, &page2);
+        assert_eq!(texts(&o.emit), vec![STORY[1]]);
+        assert!(o.suppressed.is_empty());
+
+        // Mid-paragraph quote of previous line (does NOT start at byte 0) stays completely intact
+        let mid_quote = format!("彼女は急に{}と呟いた。\nそして静かに立ち上がった。", STORY[1]);
+        let o2 = s.line(t + 4000, &mid_quote);
+        assert_eq!(texts(&o2.emit), vec![mid_quote.as_str()]);
+        assert!(o2.suppressed.is_empty());
     }
 }
