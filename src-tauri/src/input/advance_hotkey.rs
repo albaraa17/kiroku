@@ -343,8 +343,10 @@ mod win_impl {
         }
     }
 
-    /// Sends a 0ms silent background click (`WM_LBUTTONDOWN` + `WM_LBUTTONUP`) at the safe
-    /// upper-center `(w / 2, h / 3)` of the attached game's client area.
+    /// Sends a silent background click (`WM_LBUTTONDOWN` held ~35ms then `WM_LBUTTONUP`) at the
+    /// safe upper-center `(w / 2, h / 3)` of the attached game's client area.
+    /// The 35ms hold is 0ms latency on mouse-down engines while spanning ~2 frames at 60 FPS so
+    /// frame-polled engines (SDL2/Light.vn, Unity, etc.) never cancel Down+Up in the same frame.
     pub fn send_background_click(pid: u32) -> bool {
         let Some(hwnd) = find_main_game_hwnd(pid) else {
             return false;
@@ -364,23 +366,53 @@ mod win_impl {
             };
             let lparam: LPARAM = (((y as isize) & 0xFFFF) << 16) | ((x as isize) & 0xFFFF);
             let _ = PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam);
+            std::thread::sleep(Duration::from_millis(35));
             let _ = PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam);
             true
         }
     }
 
-    unsafe fn force_activate(hwnd: HWND) {
+    unsafe fn force_activate(hwnd: HWND) -> bool {
         unsafe {
-            let cur_tid = GetCurrentThreadId();
-            let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
-            if cur_tid != target_tid && target_tid != 0 {
-                let _ = AttachThreadInput(cur_tid, target_tid, 1);
-                let _ = SetForegroundWindow(hwnd);
-                // Intentionally omit BringWindowToTop to avoid fighting Magpie's overlay Z-order
-                let _ = AttachThreadInput(cur_tid, target_tid, 0);
-            } else {
-                let _ = SetForegroundWindow(hwnd);
+            let fg = GetForegroundWindow();
+            if fg == hwnd {
+                return true;
             }
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.is_null() {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+
+            // Attach to the thread that currently owns Windows' foreground lock (e.g. Chrome),
+            // as well as the target thread, so SetForegroundWindow succeeds reliably.
+            let attached_fg =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+            // Intentionally omit BringWindowToTop to avoid fighting Magpie's overlay Z-order
+            let _ = SetForegroundWindow(hwnd);
+
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+
+            // Fallback: inject unassigned mask key to satisfy ForegroundLockTimeout if needed
+            send_menu_mask_key();
+            let _ = SetForegroundWindow(hwnd);
+            GetForegroundWindow() == hwnd
         }
     }
 
@@ -415,8 +447,32 @@ mod win_impl {
             let already_active = is_magpie_or_target(previous, pid);
 
             if !already_active {
-                force_activate(hwnd);
-                std::thread::sleep(Duration::from_millis(35));
+                let _ = force_activate(hwnd);
+                // Confirm foreground switch actually landed before sending Enter so we never
+                // drop clicks or leak Enter into Chrome/Anki during ForegroundLockTimeout.
+                let mut activated = false;
+                for _ in 0..24 {
+                    if is_magpie_or_target(GetForegroundWindow(), pid) {
+                        activated = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if !activated {
+                    let _ = force_activate(hwnd);
+                    for _ in 0..10 {
+                        if is_magpie_or_target(GetForegroundWindow(), pid) {
+                            activated = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                if !activated {
+                    return false;
+                }
+                // Let the game pump WM_ACTIVATE / WM_SETFOCUS (1-2 frames) before keydown
+                std::thread::sleep(Duration::from_millis(25));
             }
 
             // Hardware scan code 0x1C for VK_RETURN (needed for DirectInput / stubborn engines)
@@ -450,8 +506,8 @@ mod win_impl {
             SendInput(1, &up, std::mem::size_of::<INPUT>() as i32);
 
             if !already_active && !previous.is_null() {
-                std::thread::sleep(Duration::from_millis(35));
-                force_activate(previous);
+                std::thread::sleep(Duration::from_millis(25));
+                let _ = force_activate(previous);
             }
             true
         }

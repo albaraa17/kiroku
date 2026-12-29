@@ -502,7 +502,18 @@ static void TryHookDirectInput8() {
 
 static LRESULT CALLBACK SubclassWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_ctrlMsg != 0 && msg == g_ctrlMsg) {
-        InterlockedExchange(&g_enabled, wParam ? 1 : 0);
+        LONG prev = InterlockedExchange(&g_enabled, wParam ? 1 : 0);
+        if (wParam && !prev) {
+            if (g_isUnicode) {
+                PostMessageW(hwnd, WM_ACTIVATEAPP, TRUE, 0);
+                PostMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+                PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
+            } else {
+                PostMessageA(hwnd, WM_ACTIVATEAPP, TRUE, 0);
+                PostMessageA(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+                PostMessageA(hwnd, WM_SETFOCUS, 0, 0);
+            }
+        }
         return 0;
     }
 
@@ -530,12 +541,14 @@ static LRESULT CALLBACK SubclassWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             }
             break;
         case WM_INPUT:
+        case WM_MOUSELEAVE:
+        case WM_NCMOUSELEAVE:
+        case WM_CAPTURECHANGED:
             if (!IsGameTrulyForeground()) {
                 return 0;
             }
             break;
         case WM_LBUTTONDOWN:
-        case WM_LBUTTONUP:
             if (!IsGameTrulyForeground()) {
                 int x = (int)(short)LOWORD(lParam);
                 int y = (int)(short)HIWORD(lParam);
@@ -545,16 +558,29 @@ static LRESULT CALLBACK SubclassWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     InterlockedExchange(&g_hasSyntheticPt, 1);
                 }
                 CallOrigWndProc(hwnd, WM_MOUSEMOVE, 0, lParam);
-                if (msg == WM_LBUTTONDOWN) {
-                    InterlockedExchange(&g_pulseKey, VK_LBUTTON);
-                    InterlockedExchange(&g_pulseEdgeConsumed, 0);
-                    InterlockedExchange(&g_diBufferedPhase, 1);
-                    g_syntheticUntilTick = GetTickCount64() + 65;
-                }
+                InterlockedExchange(&g_pulseKey, VK_LBUTTON);
+                InterlockedExchange(&g_pulseEdgeConsumed, 0);
+                InterlockedExchange(&g_diBufferedPhase, 1);
+                g_syntheticUntilTick = GetTickCount64() + 80;
                 InterlockedIncrement(&g_inSyntheticClick);
                 LRESULT res = CallOrigWndProc(hwnd, msg, wParam, lParam);
                 InterlockedDecrement(&g_inSyntheticClick);
                 return res;
+            }
+            break;
+        case WM_LBUTTONUP:
+            if (!IsGameTrulyForeground()) {
+                int x = (int)(short)LOWORD(lParam);
+                int y = (int)(short)HIWORD(lParam);
+                if (x > 0 && y > 0) {
+                    g_syntheticClientPt.x = x;
+                    g_syntheticClientPt.y = y;
+                    InterlockedExchange(&g_hasSyntheticPt, 1);
+                }
+                // Release synthetic pulse cleanly so key-state queries report UP during/after WM_LBUTTONUP
+                g_syntheticUntilTick = 0;
+                InterlockedExchange(&g_pulseKey, 0);
+                return CallOrigWndProc(hwnd, msg, wParam, lParam);
             }
             break;
         case WM_KEYDOWN:
